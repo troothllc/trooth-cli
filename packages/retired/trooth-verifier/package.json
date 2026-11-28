@@ -1,0 +1,20 @@
+{
+  "name": "@trooth/verifier",
+  "version": "0.0.2",
+  "description": "Retired name. Use the trooth package (npm i trooth) to check Trooth records and receipts, or trooth-verify on PyPI.",
+  "license": "Apache-2.0",
+  "author": "Trooth, LLC (https://www.trooth.co)",
+  "homepage": "https://trooth.co/docs/cli",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/troothllc/trooth-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/troothllc/trooth-cli/issues"
+  },
+  "keywords": [
+    "trooth",
+    "retired"
+  ],
+  "main": "index.js"
+}

@@ -2,6 +2,10 @@
 
 Each release of `trooth` on npm, newest first.
 
+## Unreleased
+
+- The retired npm names `@trooth/verifier` (0.0.2) and `trooth-preflight` (1.1.1) have their sources in packages/retired, with READMEs that say they are retired and point to the trooth package, ready to publish and deprecate (CA-D-003, CA-D-004).
+
 ## 0.27.3 (2026-11-27)
 
 - `--help` and `-h` on every command print that command's usage and its exit codes and exit 0, and do nothing else. `trooth logout --help` used to sign out, `trooth login --help` started a sign-in, `trooth semanto --help`, `trooth network --help` and `trooth tools --help` called the MCP server, and `trooth api --help` and `trooth completion --help` exited 2. `trooth help <command>` now covers these commands too.
