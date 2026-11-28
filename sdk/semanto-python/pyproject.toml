@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "semanto"
+version = "0.2.0"
+description = "Semanto by Trooth. Installs trooth, the Python reader that checks a company's Semanto signed copy."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Trooth, LLC" }]
+requires-python = ">=3.9"
+dependencies = ["trooth>=0.6.0"]
+
+[project.urls]
+Homepage = "https://trooth.co/docs/semanto"
+Source = "https://github.com/troothllc/trooth-cli/tree/main/sdk/semanto-python"
+
+[tool.setuptools]
+packages = ["semanto"]

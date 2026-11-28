@@ -2,6 +2,10 @@
 
 Each release of `trooth` on npm, newest first.
 
+## Unreleased (cli77, 2026-11-28)
+
+- The `semanto` Python package's source is in this repository (sdk/semanto-python) and is published from it by publish-semanto-python.yml with PyPI trusted publishing, so its files carry PEP 740 attestations. Version 0.2.0 installs `trooth` 0.6.0 or later, the Python reader of Semanto signed copies. Nothing in the `trooth` npm package changes.
+
 ## 0.27.3 (2026-11-27)
 
 - `--help` and `-h` on every command print that command's usage and its exit codes and exit 0, and do nothing else. `trooth logout --help` used to sign out, `trooth login --help` started a sign-in, `trooth semanto --help`, `trooth network --help` and `trooth tools --help` called the MCP server, and `trooth api --help` and `trooth completion --help` exited 2. `trooth help <command>` now covers these commands too.
