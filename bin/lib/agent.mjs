@@ -28,8 +28,9 @@ import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import { join } from 'node:path';
+import { HARNESS_HELP, harnessMain } from './harness.mjs';
 
-export const AGENT_COMMANDS = new Set(['semanto', 'network', 'api', 'tools', 'login', 'logout', 'config', 'completion', 'status']);
+export const AGENT_COMMANDS = new Set(['semanto', 'network', 'api', 'tools', 'login', 'logout', 'config', 'completion', 'status', 'harness']);
 export const AGENT_EXIT = { OK: 0, REFUSED: 2, APPROVAL: 3, UNREACHABLE: 4, MISMATCH: 9 };
 
 const DEFAULTS = {
@@ -310,6 +311,31 @@ async function apiCommand(io, args, env) {
   return res.status >= 400 ? AGENT_EXIT.REFUSED : AGENT_EXIT.OK;
 }
 
+/**
+ * cli81: the one signed-in call `trooth harness status` and `run` make, printed as `trooth api` prints it. A run sends
+ * an Idempotency-Key, so the Worker treats a repeat as the same request; a person-only route uses the stored sign-in,
+ * never TROOTH_API_KEY; a run that gets no answer says it may have started.
+ */
+async function harnessRequest(io, method, path, body, env, opts = {}) {
+  const cfg = resolveConfig({}, env);
+  const token = opts.personOnly ? await credentialFor(io, cfg.semanto_mcp.value, cfg, { ...env, TROOTH_API_KEY: '' }) : env.TROOTH_API_KEY || (await credentialFor(io, cfg.semanto_mcp.value, cfg, env));
+  if (!token) { io.errLine(opts.personOnly ? 'error this route is for a person: sign in with `trooth login` (an agent key is refused).' : "error sign in first: `trooth login`, or set TROOTH_API_KEY to an owner key of Trooth's workspace."); return AGENT_EXIT.REFUSED; }
+  const headers = { accept: 'application/json', authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}), ...(opts.idempotencyKey ? { 'idempotency-key': opts.idempotencyKey } : {}) };
+  let res;
+  try {
+    res = await http(io, cfg.api_base.value + path, { method, headers, ...(body ? { body: JSON.stringify(body) } : {}) }, opts.timeoutMs || Number(cfg.timeout_ms.value));
+  } catch (e) {
+    if (opts.startsRun) io.errLine('The run may have started on the Worker: read `trooth harness status` before anything else. Its approval is spent; do not start it again.');
+    throw e;
+  }
+  const text = await res.text();
+  let parsed = text;
+  try { parsed = JSON.parse(text); } catch { /* text */ }
+  io.out(typeof parsed === 'string' ? parsed : JSON.stringify(parsed, null, 2));
+  if (res.status >= 500) return AGENT_EXIT.UNREACHABLE;
+  return res.status >= 400 ? AGENT_EXIT.REFUSED : AGENT_EXIT.OK;
+}
+
 /** K9: every operation on both servers, with its MCP name, REST route, CLI command and approval class. */
 async function toolsCommand(io, args, env) {
   const cfg = resolveConfig({}, env);
@@ -559,6 +585,7 @@ export const AGENT_HELP = {
   logout: `usage: trooth logout\n\nRemoves the stored sign-in from the OS keychain.\nExit codes: 0 done (also when nothing was stored).`,
   config: `usage: trooth config list | get <key> | set <key> <value> | unset <key>\n\nSettings, read from flags, then the environment, then the config file. Keys: api_base, site_base, semanto_mcp, network_mcp, timeout_ms.\nExit codes: 0 done; 2 an unknown key or a missing value.`,
   status: 'usage: trooth status [--json]\n\nCalls trooth.co, the API, Semanto and the MCP server directly and reads the incident feed.\nExit 0 when every part answers; 4 when one is down (a 5xx or no answer).',
+  harness: HARNESS_HELP,
   completion: `usage: trooth completion bash|zsh|fish|powershell\n\nPrints a completion script for the shell named.\nExit codes: 0 printed; 2 no shell or an unknown one.`,
 };
 export const helpAsked = (args) => { for (const a of args) { if (a === '--') return false; if (a === '--help' || a === '-h') return true; } return false; };
@@ -573,6 +600,7 @@ export async function agentMain(cmd, args, io, env = process.env) {
     if (cmd === 'logout') return logoutCommand(io, args, env);
     if (cmd === 'config') return configCommand(io, args, env);
     if (cmd === 'status') return await statusCommand(io, args, env);
+    if (cmd === 'harness') return await harnessMain(args, io, { env, request: (method, path, body, opts) => harnessRequest(io, method, path, body, env, opts) });
     if (cmd === 'completion') {
       const s = completionScript(args[0]);
       if (!s) { io.errLine('error usage: trooth completion bash|zsh|fish|powershell'); return AGENT_EXIT.REFUSED; }

@@ -4,6 +4,7 @@ Each release of `trooth` on npm, newest first.
 
 ## Unreleased
 
+- `trooth harness` runs Trooth's frozen measurement manifests: it lists them, shows each one's version and cost estimate line by line and by provider against its cap, reads its status, and computes agreement between two raters' labels on your machine. `trooth harness run <id>` starts one on the Semanto Worker only with an approval file: the approver's Ed25519-signed yes to that exact manifest version and those arguments, used once, sent as the request's Idempotency-Key. `keygen` and `approve` make the key and the approval. The manifests are not shipped in the package. docs/HARNESS.md.
 - The retired npm names `@trooth/verifier` (0.0.2) and `trooth-preflight` (1.1.1) have their sources in packages/retired, with READMEs that say they are retired and point to the trooth package, ready to publish and deprecate (CA-D-003, CA-D-004).
 
 ## 0.27.3 (2026-11-27)

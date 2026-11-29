@@ -426,6 +426,7 @@ ${B}Usage${X}
   trooth config list | get <key> | set <key> <value> | unset <key>   Flags, then environment, then the file
   trooth completion bash|zsh|fish|powershell   Shell completion
   trooth status [--json]    Whether trooth.co, the API, Semanto and the MCP server answer, and recent incidents
+  trooth harness [show|status|run|kappa] <id>   The frozen measurement harnesses and their cost estimates; run needs the founder's approval token
   trooth <command> --help   A command's usage, flags and exit codes (also: trooth help <command>)
   trooth --help | --version
 

@@ -1,0 +1,64 @@
+{
+  "$comment": "A made-up manifest file for tests/harness.test.mjs: names, counts and prices are arbitrary. Trooth's real manifests are kept with its private records.",
+  "version": "fixture",
+  "harnesses": [
+    {
+      "id": "alpha",
+      "items": ["X1"],
+      "title": "A measurement with two arms",
+      "measures": "Example only.",
+      "preregistration": { "file": "fixture.md", "sha256": "00" },
+      "cost": {
+        "prices_read": "2000-01-01",
+        "lines": [
+          { "what": "provider p answers", "provider": "p", "count": 1000, "usd_each": 0.1 },
+          { "what": "provider q answers", "provider": "q", "count": 500, "usd_each": 0.2 },
+          { "what": "provider p grades", "provider": "p", "count": 1000, "usd_each": 0.01 }
+        ],
+        "margin": 0.2,
+        "caps_usd": { "p": 120, "q": 150 }
+      },
+      "routes": {
+        "status": { "method": "GET", "path": "/os/example/alpha" },
+        "run": { "method": "POST", "path": "/os/example/alpha/start", "body": { "round": 1 }, "built": false, "owner": "the Worker team" }
+      },
+      "before": ["the start route is on the Worker"]
+    },
+    {
+      "id": "beta",
+      "items": ["X2"],
+      "cost": { "prices_read": "2000-01-01", "lines": [{ "what": "asks", "count": 300, "usd_each": 0.05 }], "margin": 0 },
+      "routes": {
+        "status": { "method": "GET", "path": "/os/example/beta" },
+        "run": { "method": "POST", "path": "/os/example/beta/plan", "body_sha256": "SET_BY_TEST", "built": true }
+      }
+    },
+    {
+      "id": "gamma",
+      "items": ["X3"],
+      "cost": { "prices_read": "2000-01-01", "lines": [{ "what": "asks", "count": 40, "usd_each": 0.5 }], "margin": 0.1 },
+      "routes": {
+        "status": { "method": "GET", "path": "/os/example/gamma" },
+        "run": { "method": "POST", "path": "/os/example/gamma/step", "args": [{ "flag": "item", "field": "item_id", "required": true }, { "flag": "mode", "field": "mode", "required": true, "one_of": ["one", "two"] }], "built": true, "person_only": true }
+      }
+    },
+    {
+      "id": "delta",
+      "items": ["X4"],
+      "cost": { "prices_read": "2000-01-01", "lines": [{ "what": "prompts", "count": 70, "usd_each": 0.03 }], "margin": 0.25 },
+      "routes": {
+        "status": { "method": "GET", "path": "/os/example/delta" },
+        "run": { "method": "POST", "path": "/os/example/delta/run", "body": { "company": "example" }, "args": [{ "flag": "company", "field": "company", "required": false, "overridable": true }], "built": true }
+      }
+    },
+    {
+      "id": "kap",
+      "items": ["X5"],
+      "cost": { "prices_read": "2000-01-01", "lines": [{ "what": "computed here", "count": 0, "usd_each": 0 }], "margin": 0 },
+      "routes": {
+        "status": { "method": "GET", "path": "/os/example/kap" },
+        "run": { "method": "LOCAL", "path": "trooth harness kappa --labels FILE" }
+      }
+    }
+  ]
+}
