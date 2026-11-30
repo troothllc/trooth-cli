@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { approvalProblem, canonical, cohenKappa, digestOf, estimate, harnessMain, kappaReport, loadManifests, makeApproval, manifestProblems, newApproverKey, parseCsv, versionOf } from '../bin/lib/harness.mjs';
+import { APPROVER_KEY_PRINTED, approvalProblem, approverKeyPath, canonical, dashboardOnly, cohenKappa, digestOf, estimate, harnessMain, kappaReport, loadManifests, makeApproval, manifestProblems, newApproverKey, parseCsv, versionOf } from '../bin/lib/harness.mjs';
 
 const BIN = new URL('../bin/trooth.mjs', import.meta.url).pathname;
 const FIXTURE = new URL('./fixtures/harness/manifests.json', import.meta.url).pathname;
@@ -93,7 +93,7 @@ test('cli81: an approval starts nothing unless it is signed by the named key, fo
 });
 
 test('cli81: run sends nothing without an approval, with a forged or stale one, or when the route is not built', async () => {
-  for (const h of fixture.harnesses.filter((x) => x.routes.run.method === 'POST')) {
+  for (const h of fixture.harnesses.filter((x) => x.routes.run.method === 'POST' && x.routes.run.started_from !== 'dashboard')) {
     const { o, io } = mkio(); const { calls, deps } = stub();
     assert.equal(await harnessMain(['run', h.id, ...M], io, deps), 3, `${h.id}: no approval`);
     assert.match(o.errs.join(), /approval needed: .* Nothing was sent/);
@@ -232,4 +232,59 @@ test('cli81: a run that gets no answer says it may have started, and its approva
     assert.match(r.err, /may have started on the Worker/);
     assert.equal((await run(['harness', 'run', 'delta', '--manifests', tf, '--approval', a], env)).code, 3);
   } finally { s.closeAllConnections(); s.close(); }
+});
+
+test('cli83: the approver key lives at ~/.trooth-harness-approver.key: keygen writes it there, approve reads it there, and every printed command names it', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'home-'));
+  const { o, io } = mkio(); const { deps } = stub(); deps.env.HOME = home;
+  assert.equal(APPROVER_KEY_PRINTED, '~/.trooth-harness-approver.key');
+  assert.equal(approverKeyPath({ HOME: home }), join(home, '.trooth-harness-approver.key'));
+  assert.equal(await harnessMain(['keygen'], io, deps), 0);
+  assert.ok(existsSync(join(home, '.trooth-harness-approver.key')), 'written to the default path');
+  assert.equal(await harnessMain(['keygen'], io, deps), 2, 'never overwritten');
+  // approve with no --key reads the default path: that key is not the fixture's approver, so it signs nothing
+  const out = join(dir, 'approve-default.json');
+  assert.equal(await harnessMain(['approve', 'delta', ...M, '--out', out], io, deps), 2);
+  assert.equal(existsSync(out), false);
+  // with the fixture's key copied to the default path, approve needs no --key
+  const home2 = mkdtempSync(join(tmpdir(), 'home-'));
+  writeFileSync(join(home2, '.trooth-harness-approver.key'), readFileSync(join(dir, 'approver.pem')), { mode: 0o600 });
+  const s2 = stub(); s2.deps.env.HOME = home2;
+  const out2 = join(dir, 'approve-default-ok.json');
+  assert.equal(await harnessMain(['approve', 'delta', ...M, '--out', out2], io, s2.deps), 0);
+  assert.equal(approvalProblem(fixture, H('delta'), JSON.parse(readFileSync(out2, 'utf8')), {}), null);
+  // the printed commands
+  const r = mkio();
+  assert.equal(await harnessMain(['run', 'delta', ...M], r.io, stub().deps), 3);
+  assert.match(r.o.errs.join('\n'), /trooth harness approve delta --manifests FILE --key ~\/\.trooth-harness-approver\.key --out APPROVAL_FILE/);
+  const u = mkio();
+  assert.equal(await harnessMain(['approve', 'delta', ...M], u.io, stub().deps), 2);
+  assert.match(u.o.errs.join('\n'), /--key ~\/\.trooth-harness-approver\.key/);
+  const sh = mkio();
+  assert.equal(await harnessMain(['show', 'delta', ...M], sh.io, stub().deps), 0);
+  assert.match(sh.o.lines.join('\n'), /--key ~\/\.trooth-harness-approver\.key/);
+  assert.doesNotMatch(readFileSync(new URL('../docs/HARNESS.md', import.meta.url), 'utf8'), /\.trooth\/harness-approver/);
+});
+
+test('cli83: a harness started from the dashboard only is listed and shown, never approved or started here', async () => {
+  assert.equal(dashboardOnly(H('eps')), true);
+  assert.equal(dashboardOnly(H('gamma')), false);
+  const l = mkio(); const { calls, deps } = stub();
+  assert.equal(await harnessMain(['list', ...M], l.io, deps), 0);
+  assert.match(l.o.lines.join('\n'), /eps .*dashboard only/);
+  const sh = mkio();
+  assert.equal(await harnessMain(['show', 'eps', ...M], sh.io, deps), 0);
+  assert.match(sh.o.lines.join('\n'), /started from the dashboard only/);
+  assert.match(sh.o.lines.join('\n'), /Started from the dashboard, never from this command/);
+  const a = mkio();
+  assert.equal(await harnessMain(['approve', 'eps', ...M, '--key', join(dir, 'approver.pem'), '--out', join(dir, 'eps.json')], a.io, deps), 2);
+  assert.equal(existsSync(join(dir, 'eps.json')), false);
+  const forged = makeApproval(H('eps'), { item_id: 'i1', mode: 'one' }, readFileSync(join(dir, 'approver.pem'), 'utf8'));
+  const f = join(dir, 'eps-forged.json'); writeFileSync(f, JSON.stringify(forged));
+  const r = mkio();
+  assert.equal(await harnessMain(['run', 'eps', ...M, '--approval', f, '--item', 'i1', '--mode', 'one'], r.io, deps), 2);
+  assert.match(r.o.errs.join('\n'), /dashboard only/);
+  assert.equal(calls.length, 0, 'nothing was sent');
+  const help = mkio();
+  assert.match((await import('../bin/lib/harness.mjs')).HARNESS_HELP, /started only from the dashboard/);
 });

@@ -14,8 +14,9 @@
 //   trooth harness --manifests FILE                    each harness, its estimate and whether it can start yet
 //   trooth harness show <id> --manifests FILE [--json] one manifest: digest and estimate line by line
 //   trooth harness status <id> --manifests FILE        the harness's own read (one GET; no model is asked)
-//   trooth harness keygen --out FILE                   an approver key: the private key to FILE, the public key printed
-//   trooth harness approve <id> --manifests FILE --key FILE --out FILE [--<arg> value] [--hours N]
+//   trooth harness keygen [--out FILE]                 an approver key: the private key to FILE (default ~/.trooth-harness-approver.key),
+//                                                      the public key printed
+//   trooth harness approve <id> --manifests FILE [--key FILE] --out FILE [--<arg> value] [--hours N]
 //                                                      the approver's signed yes to this version, these arguments, once
 //   trooth harness run <id> --manifests FILE --approval FILE [--body FILE]
 //                                                      the one POST that starts paid asks on the Worker
@@ -30,6 +31,14 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+
+/** cli83: where the approver's private key is kept, and the path every printed command names. */
+export const APPROVER_KEY_PRINTED = '~/.trooth-harness-approver.key';
+export const approverKeyPath = (env = process.env) => join(env.HOME || homedir(), '.trooth-harness-approver.key');
+/** cli83: a harness whose manifest says started_from "dashboard" is started only there, where the owner confirms it with the signing passkey. */
+export const dashboardOnly = (h) => h.routes.run.started_from === 'dashboard';
+const approveCommand = (h) => `trooth harness approve ${h.id} --manifests FILE --key ${APPROVER_KEY_PRINTED} --out APPROVAL_FILE`;
 
 /** Canonical JSON: keys sorted at every depth, no whitespace. The digest is over these bytes. */
 export function canonical(v) {
@@ -228,12 +237,13 @@ function showText(h, est) {
   out.push('', `Status: GET ${h.routes.status.path}`, `Run: ${run.method} ${run.path}${run.built === false ? `  (not on the Worker yet: ${run.owner || 'the Worker'})` : ''}`);
   if ((run.args || []).length) out.push(`  arguments: ${run.args.map((a) => `--${a.flag}${a.required ? '' : ' (optional)'}`).join(', ')}`);
   if (run.body_sha256 === null) out.push('  the body file it sends is not frozen in the manifest yet');
+  if (dashboardOnly(h)) out.push('  started from the dashboard only: the owner confirms it there with the signing passkey, which this command cannot give');
   if (Array.isArray(h.before) && h.before.length) out.push('', 'Before it runs:', ...h.before.map((b) => `  - ${b}`));
-  out.push('', `Version: ${versionOf(h)} (sha256 ${digestOf(h)})`, 'A run needs the approver\'s signed approval of this version: trooth harness approve.');
+  out.push('', `Version: ${versionOf(h)} (sha256 ${digestOf(h)})`, dashboardOnly(h) ? 'Started from the dashboard, never from this command.' : `A run needs the approver's signed approval of this version: ${approveCommand(h)}`);
   return out.join('\n');
 }
 
-export const HARNESS_HELP = "usage: trooth harness [show <id> | status <id> | approve <id> | run <id> | keygen | kappa] --manifests FILE [--json]\n\nThe frozen measurement harnesses Trooth runs on its Semanto Worker, each with its cost estimate. A run sends its one POST only with --approval FILE: the approver's Ed25519-signed yes to that exact manifest version and those arguments, used once. Show, keygen, approve and kappa make no network call; status is one GET. TROOTH_HARNESS_MANIFESTS can stand for --manifests.\nExit codes: 0 done; 2 refused, with the fix on stderr; 3 a person must approve the estimate first; 4 Trooth could not be reached (for a run: it may have started; read its status before anything else).";
+export const HARNESS_HELP = "usage: trooth harness [show <id> | status <id> | approve <id> | run <id> | keygen | kappa] --manifests FILE [--json]\n\nThe frozen measurement harnesses Trooth runs on its Semanto Worker, each with its cost estimate. A run sends its one POST only with --approval FILE: the approver's Ed25519-signed yes to that exact manifest version and those arguments, used once. The approver's key is kept at ~/.trooth-harness-approver.key: keygen writes it there and approve reads it there unless --out or --key names another file. A harness whose manifest says started_from \"dashboard\" is started only from the dashboard, where the owner confirms it with the signing passkey; this command shows its estimate and status and never starts it. Show, keygen, approve and kappa make no network call; status is one GET. TROOTH_HARNESS_MANIFESTS can stand for --manifests.\nExit codes: 0 done; 2 refused, with the fix on stderr; 3 a person must approve the estimate first; 4 Trooth could not be reached (for a run: it may have started; read its status before anything else).";
 
 function runArgs(h, flags) {
   const out = {};
@@ -283,8 +293,7 @@ export async function harnessMain(args, io, deps) {
     return 0;
   }
   if (sub === 'keygen') {
-    const out = val('out');
-    if (!out) { io.errLine('error usage: trooth harness keygen --out FILE (the private key goes to FILE; keep it off any shared disk)'); return 2; }
+    const out = val('out') || approverKeyPath(env);
     if (existsSync(out)) { io.errLine(`error ${out} exists; an approver key is never overwritten`); return 2; }
     const k = newApproverKey();
     writeFileSync(out, k.privatePem, { mode: 0o600, flag: 'wx' });
@@ -300,10 +309,10 @@ export async function harnessMain(args, io, deps) {
   const file = loaded.file;
   const all = file.harnesses;
   if (sub === 'list') {
-    const rows = all.map((h) => ({ id: h.id, items: h.items || [], estimate_usd: estimate(h).total, can_start: h.routes.run.method === 'POST' && h.routes.run.built !== false && h.routes.run.body_sha256 !== null, version: versionOf(h) }));
+    const rows = all.map((h) => ({ id: h.id, items: h.items || [], estimate_usd: estimate(h).total, can_start: h.routes.run.method === 'POST' && h.routes.run.built !== false && h.routes.run.body_sha256 !== null && !dashboardOnly(h), dashboard_only: dashboardOnly(h), version: versionOf(h) }));
     if (json) io.emitJson({ harnesses: rows, approver_key: !!file.approver_public_key });
     else {
-      for (const r of rows) io.out(`${r.id.padEnd(6)} ${r.items.join(', ').padEnd(12)} ${usd(r.estimate_usd).padStart(10)}  ${r.can_start ? 'can start' : all.find((h) => h.id === r.id).routes.run.method === 'LOCAL' ? 'runs here' : 'cannot start yet'}`);
+      for (const r of rows) io.out(`${r.id.padEnd(6)} ${r.items.join(', ').padEnd(12)} ${usd(r.estimate_usd).padStart(10)}  ${r.can_start ? 'can start' : r.dashboard_only ? 'dashboard only' : all.find((h) => h.id === r.id).routes.run.method === 'LOCAL' ? 'runs here' : 'cannot start yet'}`);
       if (!file.approver_public_key) io.out('No approver key is named in the manifest file, so no run can be approved yet.');
     }
     return 0;
@@ -319,8 +328,9 @@ export async function harnessMain(args, io, deps) {
   if (sub === 'status') return deps.request('GET', h.routes.status.path, null, { personOnly: !!h.routes.run.person_only });
   if (sub === 'approve') {
     if (h.routes.run.method !== 'POST') { io.errLine(`error ${h.id} runs on this machine and needs no approval: ${h.routes.run.path}`); return 2; }
-    const key = val('key'); const out = val('out');
-    if (!key || !out) { io.errLine(`error usage: trooth harness approve ${h.id} --manifests FILE --key PRIVATE_KEY_FILE --out APPROVAL_FILE [--<arg> value] [--hours N]`); return 2; }
+    if (dashboardOnly(h)) { io.errLine(`error ${h.id} is started from the dashboard only, where the owner confirms it with the signing passkey; there is nothing to sign here. Nothing was written.`); return 2; }
+    const key = val('key') || approverKeyPath(env); const out = val('out');
+    if (!out) { io.errLine(`error usage: ${approveCommand(h)} [--<arg> value] [--hours N]`); return 2; }
     const ra = runArgs(h, flags);
     if (ra.problem) { io.errLine(`error ${ra.problem}`); return 2; }
     let pem;
@@ -336,10 +346,11 @@ export async function harnessMain(args, io, deps) {
   if (sub === 'run') {
     const run = h.routes.run;
     if (run.method === 'LOCAL') { io.errLine(`error ${h.id} runs on this machine: ${run.path}`); return 2; }
+    if (dashboardOnly(h)) { io.errLine(`error ${h.id} is started from the dashboard only, where the owner confirms it with the signing passkey. Nothing was sent.`); return 2; }
     const ra = runArgs(h, flags);
     let approval = null;
     if (val('approval')) { try { approval = JSON.parse(readFileSync(val('approval'), 'utf8')); } catch (e) { io.errLine(`error the approval file could not be read: ${e.message}`); return 2; } }
-    if (!approval) { io.errLine(`approval needed: ${h.id} is estimated at ${usd(est.total)} (prices read ${est.prices_read}). Nothing was sent. The approver reads \`trooth harness show ${h.id}\` and, to say yes, signs an approval with \`trooth harness approve\`; then pass it with --approval FILE.`); return 3; }
+    if (!approval) { io.errLine(`approval needed: ${h.id} is estimated at ${usd(est.total)} (prices read ${est.prices_read}). Nothing was sent. The approver reads \`trooth harness show ${h.id}\` and, to say yes, signs an approval with \`${approveCommand(h)}\`; then pass that file with --approval FILE.`); return 3; }
     if (ra.problem) { io.errLine(`error ${ra.problem}. Nothing was sent.`); return 2; }
     const why = approvalProblem(file, h, approval, ra.args, now);
     if (why) { io.errLine(`approval needed: ${why}. Nothing was sent.`); return 3; }

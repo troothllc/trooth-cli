@@ -23,10 +23,10 @@ Trooth keeps its manifests with its private records. This package ships none. Pa
 
 A run starts only with an approval file. The approver:
 
-1. makes a key once, with `trooth harness keygen --out FILE`;
+1. makes a key once, with `trooth harness keygen`, which writes the private key to `~/.trooth-harness-approver.key` (mode 600);
 2. puts the printed public key in the manifest file as `approver_public_key`;
 3. reads `trooth harness show <id>`;
-4. signs a yes with `trooth harness approve <id> --key FILE --out APPROVAL [--<arg> value]`.
+4. signs a yes with `trooth harness approve <id> --manifests FILE --key ~/.trooth-harness-approver.key --out APPROVAL [--<arg> value]` (`--key` may be left out: that path is the default).
 
 The approval names the harness, the manifest version, the exact run arguments, a one-time nonce and an expiry (72 hours by default), and it is signed with Ed25519. A run checks five things:
 
@@ -47,8 +47,8 @@ This is a gate in the client. A route called some other way, such as `trooth api
 | `trooth harness --manifests FILE` | none | Each harness, its estimate, and whether it can start yet |
 | `trooth harness show <id> --manifests FILE [--json]` | none | The manifest, its version, and the estimate line by line and by provider |
 | `trooth harness status <id> --manifests FILE` | one GET | The harness's own read on api.trooth.co |
-| `trooth harness keygen --out FILE` | none | An approver key: the private key to FILE (mode 600), the public key printed |
-| `trooth harness approve <id> --manifests FILE --key FILE --out FILE` | none | The approver's signed yes to this version and these arguments, once |
+| `trooth harness keygen [--out FILE]` | none | An approver key: the private key to `~/.trooth-harness-approver.key` or FILE (mode 600, never overwritten), the public key printed |
+| `trooth harness approve <id> --manifests FILE [--key ~/.trooth-harness-approver.key] --out FILE` | none | The approver's signed yes to this version and these arguments, once |
 | `trooth harness run <id> --manifests FILE --approval FILE` | one POST | Starts it on the Worker; refused, and nothing sent, unless the approval checks |
 | `trooth harness kappa --labels FILE [--a COL] [--b COL] [--min N] [--gate K] [--bar K]` | none | Agreement between two raters' labels |
 
@@ -66,3 +66,7 @@ It prints Cohen's kappa on the three labels, and on wrong against every other la
 - 2: refused, with the fix on stderr.
 - 3: a person must approve the estimate first.
 - 4: Trooth could not be reached. For a run, this means it may have started.
+
+## Started from the dashboard only
+
+A harness whose manifest says `"started_from": "dashboard"` in `routes.run` is started only from the dashboard, where the owner confirms it with the signing passkey on the Worker; a command line cannot give that confirmation. `list` shows it as `dashboard only`, `show` and `status` work as for any harness, and `approve` and `run` refuse it and send nothing.
