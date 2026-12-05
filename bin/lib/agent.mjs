@@ -323,7 +323,8 @@ async function harnessRequest(io, method, path, body, env, opts = {}) {
   const headers = { accept: 'application/json', authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}), ...(opts.idempotencyKey ? { 'idempotency-key': opts.idempotencyKey } : {}), ...(opts.approvalHeader ? { 'trooth-harness-approval': opts.approvalHeader } : {}) };
   let res;
   try {
-    res = await http(io, cfg.api_base.value + path, { method, headers, ...(body ? { body: JSON.stringify(body) } : {}) }, opts.timeoutMs || Number(cfg.timeout_ms.value));
+    // cli88: a redirect is refused, so the approval header never follows one to another host.
+    res = await http(io, cfg.api_base.value + path, { method, headers, redirect: 'error', ...(body ? { body: JSON.stringify(body) } : {}) }, opts.timeoutMs || Number(cfg.timeout_ms.value));
   } catch (e) {
     if (opts.startsRun) io.errLine('The run may have started on the Worker: read `trooth harness status` before anything else. Its approval is spent; do not start it again.');
     throw e;

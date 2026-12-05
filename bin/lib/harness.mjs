@@ -333,6 +333,8 @@ export async function harnessMain(args, io, deps) {
     if (!out) { io.errLine(`error usage: ${approveCommand(h)} [--<arg> value] [--hours N]`); return 2; }
     const ra = runArgs(h, flags);
     if (ra.problem) { io.errLine(`error ${ra.problem}`); return 2; }
+    // cli88: the Worker refuses an approval that lives longer than 72 hours, so one is never signed.
+    if (val('hours') && !(Number(val('hours')) > 0 && Number(val('hours')) <= 72)) { io.errLine('error --hours is 1 to 72: the Worker refuses an approval that lives longer. Nothing was written.'); return 2; }
     let pem;
     try { pem = readFileSync(key, 'utf8'); } catch (e) { io.errLine(`error ${key} could not be read: ${e.message}`); return 2; }
     let approval;

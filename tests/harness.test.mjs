@@ -41,7 +41,7 @@ const run = (args, env = {}) => new Promise((resolve) => {
 });
 async function recorder() {
   const hits = [];
-  const s = http.createServer((req, res) => { let b = ''; req.on('data', (d) => (b += d)); req.on('end', () => { hits.push({ method: req.method, url: req.url, body: b, auth: req.headers.authorization || '', idem: req.headers['idempotency-key'] || '' }); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true}'); }); });
+  const s = http.createServer((req, res) => { let b = ''; req.on('data', (d) => (b += d)); req.on('end', () => { hits.push({ method: req.method, url: req.url, body: b, auth: req.headers.authorization || '', idem: req.headers['idempotency-key'] || '', approval: req.headers['trooth-harness-approval'] || '' }); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true}'); }); });
   await new Promise((r) => s.listen(0, '127.0.0.1', r));
   return { url: `http://127.0.0.1:${s.address().port}`, hits, close: () => { s.closeAllConnections(); s.close(); } };
 }
@@ -209,6 +209,9 @@ test('cli81: the CLI: list and show make no call; status is one GET; a run is on
     assert.equal((await run(['harness', 'run', 'delta', ...M, '--approval', a], env)).code, 3, 'spent');
     const nonce = JSON.parse(readFileSync(a, 'utf8')).nonce;
     assert.deepEqual(s.hits.map((h) => [h.method, h.url, h.auth, h.body, h.idem]), [['GET', '/os/example/delta', 'Bearer tsk_test', '', ''], ['POST', '/os/example/delta/run', 'Bearer tsk_test', '{"company":"example"}', `harness-${nonce}`]]);
+    // cli88: the POST carries the approval file itself in Trooth-Harness-Approval; the status GET carries none.
+    assert.equal(s.hits[0].approval, '');
+    assert.deepEqual(JSON.parse(Buffer.from(s.hits[1].approval, 'base64').toString('utf8')), JSON.parse(readFileSync(a, 'utf8')));
     const person = await run(['harness', 'run', 'gamma', ...M, '--approval', approvalFile(H('gamma'), { item_id: 'i1', mode: 'one' }), '--item', 'i1', '--mode', 'one'], env);
     assert.equal(person.code, 2, 'a person-only route does not use TROOTH_API_KEY');
     assert.match(person.err, /this route is for a person/);
@@ -290,3 +293,11 @@ test('cli83: a harness started from the dashboard only is listed and shown, neve
   const help = mkio();
   assert.match((await import('../bin/lib/harness.mjs')).HARNESS_HELP, /started only from the dashboard/);
 });
+
+test('cli88: approve refuses --hours over 72, which the Worker would refuse after the approval was spent here', async () => {
+  const { o, io } = mkio(); const { deps } = stub();
+  const out = join(dir, `long-${Date.now()}.json`);
+  assert.equal(await harnessMain(['approve', 'delta', ...M, '--key', join(dir, 'approver.pem'), '--out', out, '--hours', '73'], io, deps), 2);
+  assert.match(o.errs.join(), /--hours is 1 to 72/);
+});
+
