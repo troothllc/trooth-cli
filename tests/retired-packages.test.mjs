@@ -41,7 +41,7 @@ ok(v.main === "index.js", "@trooth/verifier: requiring it says where to go");
 // CA-D-005: pyproject and the fallback __version__ agree, and the package reads its own metadata first.
 const pyproject = read("sdk/python/pyproject.toml").match(/^version = "([^"]+)"/m)[1];
 const init = read("sdk/python/trooth_verify/__init__.py");
-ok(pyproject === "0.4.1", `trooth-verify pyproject is ${pyproject}`);
+ok(pyproject === "0.4.2", `trooth-verify pyproject is ${pyproject}`);
 ok([...init.matchAll(/__version__ = "([^"]+)"/g)].every((m) => m[1] === pyproject), "every fallback __version__ matches pyproject.toml");
 ok(/_dist_version\("trooth-verify"\)/.test(init), "__version__ comes from the installed metadata first");
 

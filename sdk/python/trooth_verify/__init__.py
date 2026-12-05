@@ -34,9 +34,9 @@ try:
     try:
         __version__ = _dist_version("trooth-verify")
     except _NotFound:
-        __version__ = "0.4.1"
+        __version__ = "0.4.2"
 except ImportError:  # pragma: no cover
-    __version__ = "0.4.1"
+    __version__ = "0.4.2"
 
 __all__ = [
     "ASSURANCE", "JCS_LABEL", "REASONS", "VERIFICATION_BUNDLE_V1", "WITNESS_STATEMENT_V1",
