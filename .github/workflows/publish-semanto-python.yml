@@ -1,0 +1,54 @@
+name: Publish semanto to PyPI
+
+# Publishes the Python package in sdk/semanto-python (semanto, which installs the trooth reader) to PyPI when a tag
+# semanto-python-vX.Y.Z is pushed, the way publish-python.yml publishes trooth-verify (CA-D-002, cli77). Until cli77
+# the PyPI semanto package had no source in any repository and its files carried no attestation.
+#
+# HOW IT AUTHENTICATES: PyPI trusted publishing (OpenID Connect); no PyPI token is stored or read. The upload carries
+# PEP 740 attestations (the publish action's default). ONE ACT OUTSIDE THIS FILE: on pypi.org, project semanto,
+# Publishing, add a trusted publisher with Owner troothllc, Repository trooth-cli, Workflow publish-semanto-python.yml,
+# Environment empty.
+
+on:
+  push:
+    tags:
+      - "semanto-python-v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-semanto-python
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Test, then publish semanto
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: sdk/semanto-python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: The tag is the package version
+        run: |
+          want="${GITHUB_REF_NAME#semanto-python-v}"
+          have="$(python -c 'import tomllib;print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+          if [ "$want" != "$have" ]; then echo "::error::tag ${GITHUB_REF_NAME} but pyproject.toml says ${have}"; exit 1; fi
+      - name: The tests
+        run: |
+          python -m pip install --upgrade pip build
+          python -m pip install .
+          python -m unittest discover -s tests -v
+      - name: Build the sdist and wheel once
+        run: python -m build
+      - name: Publish with trusted publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: sdk/semanto-python/dist
