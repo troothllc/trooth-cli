@@ -441,6 +441,8 @@ async function loginCommand(io, args, env) {
     if (!r.ok || !j.access_token) { io.errLine(`error the token exchange failed: ${j.error || r.status}.`); return AGENT_EXIT.REFUSED; }
     if (!save(j, reg.client_id)) { io.errLine('error the keychain refused the token; nothing was stored.'); return AGENT_EXIT.REFUSED; }
     io.errLine(`Signed in (${pairing}). The token is in the ${kc.name}.`);
+    // cli88: what the person allowed on the sign-in page, as the server reports it, so a Read grant is seen before a write is refused.
+    io.errLine(`This sign-in allows: ${typeof j.scope === 'string' && j.scope ? j.scope : Array.isArray(j.scope) && j.scope.length ? j.scope.join(' ') : '(the server did not say)'}`);
     return AGENT_EXIT.OK;
   } finally { srv.close(); }
 }
