@@ -28,8 +28,9 @@ import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import { join } from 'node:path';
+import { HARNESS_HELP, harnessMain } from './harness.mjs';
 
-export const AGENT_COMMANDS = new Set(['semanto', 'network', 'api', 'tools', 'login', 'logout', 'config', 'completion', 'status']);
+export const AGENT_COMMANDS = new Set(['semanto', 'network', 'api', 'tools', 'login', 'logout', 'config', 'completion', 'status', 'harness']);
 export const AGENT_EXIT = { OK: 0, REFUSED: 2, APPROVAL: 3, UNREACHABLE: 4, MISMATCH: 9 };
 
 const DEFAULTS = {
@@ -310,6 +311,32 @@ async function apiCommand(io, args, env) {
   return res.status >= 400 ? AGENT_EXIT.REFUSED : AGENT_EXIT.OK;
 }
 
+/**
+ * cli81: the one signed-in call `trooth harness status` and `run` make, printed as `trooth api` prints it. A run sends
+ * an Idempotency-Key, so the Worker treats a repeat as the same request; a person-only route uses the stored sign-in,
+ * never TROOTH_API_KEY; a run that gets no answer says it may have started.
+ */
+async function harnessRequest(io, method, path, body, env, opts = {}) {
+  const cfg = resolveConfig({}, env);
+  const token = opts.personOnly ? await credentialFor(io, cfg.semanto_mcp.value, cfg, { ...env, TROOTH_API_KEY: '' }) : env.TROOTH_API_KEY || (await credentialFor(io, cfg.semanto_mcp.value, cfg, env));
+  if (!token) { io.errLine(opts.personOnly ? 'error this route is for a person: sign in with `trooth login` (an agent key is refused).' : "error sign in first: `trooth login`, or set TROOTH_API_KEY to an owner key of Trooth's workspace."); return AGENT_EXIT.REFUSED; }
+  const headers = { accept: 'application/json', authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}), ...(opts.idempotencyKey ? { 'idempotency-key': opts.idempotencyKey } : {}), ...(opts.approvalHeader ? { 'trooth-harness-approval': opts.approvalHeader } : {}) };
+  let res;
+  try {
+    // cli88: a redirect is refused, so the approval header never follows one to another host.
+    res = await http(io, cfg.api_base.value + path, { method, headers, redirect: 'error', ...(body ? { body: JSON.stringify(body) } : {}) }, opts.timeoutMs || Number(cfg.timeout_ms.value));
+  } catch (e) {
+    if (opts.startsRun) io.errLine('The run may have started on the Worker: read `trooth harness status` before anything else. Its approval is spent; do not start it again.');
+    throw e;
+  }
+  const text = await res.text();
+  let parsed = text;
+  try { parsed = JSON.parse(text); } catch { /* text */ }
+  io.out(typeof parsed === 'string' ? parsed : JSON.stringify(parsed, null, 2));
+  if (res.status >= 500) return AGENT_EXIT.UNREACHABLE;
+  return res.status >= 400 ? AGENT_EXIT.REFUSED : AGENT_EXIT.OK;
+}
+
 /** K9: every operation on both servers, with its MCP name, REST route, CLI command and approval class. */
 async function toolsCommand(io, args, env) {
   const cfg = resolveConfig({}, env);
@@ -347,6 +374,7 @@ async function loginCommand(io, args, env) {
   const { flags, kv } = parse(args);
   const cfg = resolveConfig({}, env);
   const resource = kv.server === 'network' ? cfg.network_mcp.value : cfg.semanto_mcp.value;
+  const scope = typeof kv.scope === 'string' ? kv.scope.split(/[\s,]+/).filter((x) => /^[a-z_.]+(:[a-z_]+)?$/.test(x)).join(' ') : '';
   if (noInput(flags, env)) { io.errLine('error signing in needs a person at a browser, and --no-input (or CI) is set. For an agent, set TROOTH_API_KEY to an agent key made on trooth.co.'); return AGENT_EXIT.REFUSED; }
   const kc = keychain(env);
   if (!kc) { io.errLine('error no OS keychain was found (macOS Keychain or Secret Service), and Trooth never writes a token to a plain file. Set TROOTH_API_KEY to an agent key instead.'); return AGENT_EXIT.REFUSED; }
@@ -391,6 +419,8 @@ async function loginCommand(io, args, env) {
     const pairing = state.slice(0, 4).toUpperCase() + '-' + state.slice(4, 8).toUpperCase();
     const authUrl = new URL(as.authorization_endpoint);
     for (const [k, v] of Object.entries({ response_type: 'code', client_id: reg.client_id, redirect_uri, code_challenge: b64url(createHash('sha256').update(verifier).digest()), code_challenge_method: 'S256', state, resource })) authUrl.searchParams.set(k, v);
+    // cli88: the scopes asked for (`--scope`, space separated), so the sign-in server can offer them; the person still chooses on its page.
+    if (scope) authUrl.searchParams.set('scope', scope);
     const code = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve(null), 5 * 60_000);
       srv.on('request', (req, res) => {
@@ -411,6 +441,8 @@ async function loginCommand(io, args, env) {
     if (!r.ok || !j.access_token) { io.errLine(`error the token exchange failed: ${j.error || r.status}.`); return AGENT_EXIT.REFUSED; }
     if (!save(j, reg.client_id)) { io.errLine('error the keychain refused the token; nothing was stored.'); return AGENT_EXIT.REFUSED; }
     io.errLine(`Signed in (${pairing}). The token is in the ${kc.name}.`);
+    // cli88: what the person allowed on the sign-in page, as the server reports it, so a Read grant is seen before a write is refused.
+    io.errLine(`This sign-in allows: ${typeof j.scope === 'string' && j.scope ? j.scope : Array.isArray(j.scope) && j.scope.length ? j.scope.join(' ') : '(the server did not say)'}`);
     return AGENT_EXIT.OK;
   } finally { srv.close(); }
 }
@@ -555,10 +587,11 @@ export const AGENT_HELP = {
   network: `usage: trooth network [<tool>] [--name value] [--json] [--no-input]\n\nWith no tool, lists the Trooth Network tools on the Trooth MCP server. With a tool, runs it with the flags as its arguments.\n${EXIT_LINES}`,
   api: `usage: trooth api [-X METHOD] <path> [--data JSON] [--jq EXPR] [--json]\n\nCalls one route. Paths under /os and /public go to api.trooth.co; /api goes to trooth.co. Uses the stored sign-in or TROOTH_API_KEY.\n${EXIT_LINES}`,
   tools: `usage: trooth tools [--json]\n\nEvery operation once: its MCP name, REST route, CLI command and whether it asks before acting.\n${EXIT_LINES}`,
-  login: `usage: trooth login [--server semanto|network]\n\nSigns in through the browser; the token goes in the OS keychain and never in a file. With no keychain, set TROOTH_API_KEY.\n${EXIT_LINES}`,
+  login: `usage: trooth login [--server semanto|network] [--scope "semanto.content:read semanto.content:write"]\n\nSigns in through the browser; the token goes in the OS keychain and never in a file. --scope names the access to ask for; you still choose it on the sign-in page. With no keychain, set TROOTH_API_KEY.\n${EXIT_LINES}`,
   logout: `usage: trooth logout\n\nRemoves the stored sign-in from the OS keychain.\nExit codes: 0 done (also when nothing was stored).`,
   config: `usage: trooth config list | get <key> | set <key> <value> | unset <key>\n\nSettings, read from flags, then the environment, then the config file. Keys: api_base, site_base, semanto_mcp, network_mcp, timeout_ms.\nExit codes: 0 done; 2 an unknown key or a missing value.`,
   status: 'usage: trooth status [--json]\n\nCalls trooth.co, the API, Semanto and the MCP server directly and reads the incident feed.\nExit 0 when every part answers; 4 when one is down (a 5xx or no answer).',
+  harness: HARNESS_HELP,
   completion: `usage: trooth completion bash|zsh|fish|powershell\n\nPrints a completion script for the shell named.\nExit codes: 0 printed; 2 no shell or an unknown one.`,
 };
 export const helpAsked = (args) => { for (const a of args) { if (a === '--') return false; if (a === '--help' || a === '-h') return true; } return false; };
@@ -573,6 +606,7 @@ export async function agentMain(cmd, args, io, env = process.env) {
     if (cmd === 'logout') return logoutCommand(io, args, env);
     if (cmd === 'config') return configCommand(io, args, env);
     if (cmd === 'status') return await statusCommand(io, args, env);
+    if (cmd === 'harness') return await harnessMain(args, io, { env, request: (method, path, body, opts) => harnessRequest(io, method, path, body, env, opts) });
     if (cmd === 'completion') {
       const s = completionScript(args[0]);
       if (!s) { io.errLine('error usage: trooth completion bash|zsh|fish|powershell'); return AGENT_EXIT.REFUSED; }

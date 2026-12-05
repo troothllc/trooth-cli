@@ -1,0 +1,37 @@
+{
+  "name": "trooth-preflight",
+  "version": "1.1.1",
+  "description": "Retired and no longer maintained. Use npx trooth lint from the trooth package. Earlier descriptions of compliance analysis are withdrawn.",
+  "type": "module",
+  "bin": {
+    "trooth-preflight": "cli.mjs"
+  },
+  "exports": {
+    ".": "./engine.mjs"
+  },
+  "files": [
+    "cli.mjs",
+    "engine.mjs",
+    "format.mjs",
+    "controls.json",
+    "action.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node test.mjs"
+  },
+  "keywords": [
+    "trooth",
+    "retired"
+  ],
+  "license": "Apache-2.0",
+  "homepage": "https://trooth.co/docs/cli",
+  "author": "Trooth, LLC",
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/troothllc/trooth-cli.git"
+  }
+}
