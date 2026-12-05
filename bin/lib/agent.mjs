@@ -374,6 +374,7 @@ async function loginCommand(io, args, env) {
   const { flags, kv } = parse(args);
   const cfg = resolveConfig({}, env);
   const resource = kv.server === 'network' ? cfg.network_mcp.value : cfg.semanto_mcp.value;
+  const scope = typeof kv.scope === 'string' ? kv.scope.split(/[\s,]+/).filter((x) => /^[a-z_.]+(:[a-z_]+)?$/.test(x)).join(' ') : '';
   if (noInput(flags, env)) { io.errLine('error signing in needs a person at a browser, and --no-input (or CI) is set. For an agent, set TROOTH_API_KEY to an agent key made on trooth.co.'); return AGENT_EXIT.REFUSED; }
   const kc = keychain(env);
   if (!kc) { io.errLine('error no OS keychain was found (macOS Keychain or Secret Service), and Trooth never writes a token to a plain file. Set TROOTH_API_KEY to an agent key instead.'); return AGENT_EXIT.REFUSED; }
@@ -418,6 +419,8 @@ async function loginCommand(io, args, env) {
     const pairing = state.slice(0, 4).toUpperCase() + '-' + state.slice(4, 8).toUpperCase();
     const authUrl = new URL(as.authorization_endpoint);
     for (const [k, v] of Object.entries({ response_type: 'code', client_id: reg.client_id, redirect_uri, code_challenge: b64url(createHash('sha256').update(verifier).digest()), code_challenge_method: 'S256', state, resource })) authUrl.searchParams.set(k, v);
+    // cli88: the scopes asked for (`--scope`, space separated), so the sign-in server can offer them; the person still chooses on its page.
+    if (scope) authUrl.searchParams.set('scope', scope);
     const code = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve(null), 5 * 60_000);
       srv.on('request', (req, res) => {
@@ -582,7 +585,7 @@ export const AGENT_HELP = {
   network: `usage: trooth network [<tool>] [--name value] [--json] [--no-input]\n\nWith no tool, lists the Trooth Network tools on the Trooth MCP server. With a tool, runs it with the flags as its arguments.\n${EXIT_LINES}`,
   api: `usage: trooth api [-X METHOD] <path> [--data JSON] [--jq EXPR] [--json]\n\nCalls one route. Paths under /os and /public go to api.trooth.co; /api goes to trooth.co. Uses the stored sign-in or TROOTH_API_KEY.\n${EXIT_LINES}`,
   tools: `usage: trooth tools [--json]\n\nEvery operation once: its MCP name, REST route, CLI command and whether it asks before acting.\n${EXIT_LINES}`,
-  login: `usage: trooth login [--server semanto|network]\n\nSigns in through the browser; the token goes in the OS keychain and never in a file. With no keychain, set TROOTH_API_KEY.\n${EXIT_LINES}`,
+  login: `usage: trooth login [--server semanto|network] [--scope "semanto.content:read semanto.content:write"]\n\nSigns in through the browser; the token goes in the OS keychain and never in a file. --scope names the access to ask for; you still choose it on the sign-in page. With no keychain, set TROOTH_API_KEY.\n${EXIT_LINES}`,
   logout: `usage: trooth logout\n\nRemoves the stored sign-in from the OS keychain.\nExit codes: 0 done (also when nothing was stored).`,
   config: `usage: trooth config list | get <key> | set <key> <value> | unset <key>\n\nSettings, read from flags, then the environment, then the config file. Keys: api_base, site_base, semanto_mcp, network_mcp, timeout_ms.\nExit codes: 0 done; 2 an unknown key or a missing value.`,
   status: 'usage: trooth status [--json]\n\nCalls trooth.co, the API, Semanto and the MCP server directly and reads the incident feed.\nExit 0 when every part answers; 4 when one is down (a 5xx or no answer).',
