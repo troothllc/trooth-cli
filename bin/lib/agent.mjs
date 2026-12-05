@@ -320,7 +320,7 @@ async function harnessRequest(io, method, path, body, env, opts = {}) {
   const cfg = resolveConfig({}, env);
   const token = opts.personOnly ? await credentialFor(io, cfg.semanto_mcp.value, cfg, { ...env, TROOTH_API_KEY: '' }) : env.TROOTH_API_KEY || (await credentialFor(io, cfg.semanto_mcp.value, cfg, env));
   if (!token) { io.errLine(opts.personOnly ? 'error this route is for a person: sign in with `trooth login` (an agent key is refused).' : "error sign in first: `trooth login`, or set TROOTH_API_KEY to an owner key of Trooth's workspace."); return AGENT_EXIT.REFUSED; }
-  const headers = { accept: 'application/json', authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}), ...(opts.idempotencyKey ? { 'idempotency-key': opts.idempotencyKey } : {}) };
+  const headers = { accept: 'application/json', authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}), ...(opts.idempotencyKey ? { 'idempotency-key': opts.idempotencyKey } : {}), ...(opts.approvalHeader ? { 'trooth-harness-approval': opts.approvalHeader } : {}) };
   let res;
   try {
     res = await http(io, cfg.api_base.value + path, { method, headers, ...(body ? { body: JSON.stringify(body) } : {}) }, opts.timeoutMs || Number(cfg.timeout_ms.value));

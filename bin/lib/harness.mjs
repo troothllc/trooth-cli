@@ -369,7 +369,10 @@ export async function harnessMain(args, io, deps) {
     body = Object.keys(ra.args).length ? { ...(body || {}), ...ra.args } : body;
     // Recorded before the request: a run that times out cannot be started again with the same approval.
     markUsed(env, approval.nonce, { harness: h.id, version: versionOf(h), at: new Date(now).toISOString() });
-    return deps.request('POST', run.path, body, { idempotencyKey: `harness-${approval.nonce}`, timeoutMs: run.timeout_ms || 120_000, personOnly: !!run.person_only, startsRun: true });
+    // cli88: the Worker checks the same approval on every harness start (Trooth-Harness-Approval, base64 of its JSON;
+    // trooth-semanto-worker src/os/harness-approval.ts), so the run carries it; without it every start was refused.
+    const approvalHeader = Buffer.from(JSON.stringify(approval), 'utf8').toString('base64');
+    return deps.request('POST', run.path, body, { idempotencyKey: `harness-${approval.nonce}`, approvalHeader, timeoutMs: run.timeout_ms || 120_000, personOnly: !!run.person_only, startsRun: true });
   }
   io.errLine(`error unknown: trooth harness ${sub}. ${HARNESS_HELP.split('\n')[0]}`);
   return 2;

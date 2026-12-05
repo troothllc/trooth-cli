@@ -117,6 +117,8 @@ test('cli81: an approval starts one run, with its nonce as the Idempotency-Key; 
   assert.equal(await harnessMain(['run', 'delta', ...M, '--approval', a], io, deps), 0);
   const nonce = JSON.parse(readFileSync(a, 'utf8')).nonce;
   assert.deepEqual(calls.map((c) => [c.m, c.p, c.b, c.opts.idempotencyKey, c.opts.startsRun]), [['POST', '/os/example/delta/run', { company: 'example' }, `harness-${nonce}`, true]]);
+  // cli88: the run carries the approval itself, base64 of its JSON, in the header the Worker checks.
+  assert.deepEqual(JSON.parse(Buffer.from(calls[0].opts.approvalHeader, 'base64').toString('utf8')), JSON.parse(readFileSync(a, 'utf8')));
   assert.equal(await harnessMain(['run', 'delta', ...M, '--approval', a], io, deps), 3, 'used once');
   assert.match(o.errs.join(), /each approval starts one run/);
   assert.equal(await harnessMain(['run', 'delta', ...M, '--approval', approvalFile(H('delta')), '--company', 'other'], io, deps), 3, 'an argument the approval does not cover');
