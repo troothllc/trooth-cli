@@ -203,6 +203,7 @@ import { SECTION_NAMES, SECTION_OF_CATEGORY, parseSectionArgs, buildSections, re
 import { verifyEvidence, verifyDelegationReceipt, verifyLogCommitment, commitmentFromLogEntry, extractJws, EvidenceInputError, PUBLIC_STATES } from './lib/evidence.mjs';
 import { homedir } from 'node:os';
 import { AGENT_COMMANDS, AGENT_HELP, agentMain, helpAsked, updateNotice } from './lib/agent.mjs';
+import { auditProofBundle } from './lib/audit-proof.mjs';
 import { join, relative, extname, basename, dirname } from 'node:path';
 
 // The record projection, GET /api/network/profile, is served by the website:
@@ -349,6 +350,7 @@ const FLAGS = {
   guard: { bool: ['--json', '--offline'], value: ['--policy', '--tool', '--host', '--args', '--cache', '--max-age', '--base', '--log-vkey', '--timeout-ms'], multi: ['--witness'] },
   evidence: { bool: ['--json', '--online', '--log'], value: ['--keys', '--protocol', '--reference', '--log-index'] },
   delegation: { bool: ['--json', '--log'], value: ['--keys', '--delegation', '--log-index'] },
+  'audit-proof': { bool: ['--json'], value: [] },
 };
 
 /** Commands that existed in an earlier release and are gone. Naming them explicitly
@@ -427,6 +429,7 @@ ${B}Usage${X}
   trooth completion bash|zsh|fish|powershell   Shell completion
   trooth status [--json]    Whether trooth.co, the API, Semanto and the MCP server answer, and recent incidents
   trooth harness [show|status|run|kappa] <id>   The frozen measurement harnesses and their cost estimates; run needs the founder's approval token
+  trooth audit-proof <bundle.json> [--json]   Offline audit of an RFC-003 proof bundle and its statistical recomputations
   trooth <command> --help   A command's usage, flags and exit codes (also: trooth help <command>)
   trooth --help | --version
 
@@ -1150,6 +1153,22 @@ const COMMAND_HELP = {
       SEVEN,
     ],
     examples: ['trooth delegation verify delegation.json', 'trooth delegation verify receipt.jws --keys keys.json --json', 'trooth delegation verify delegation.json --log'],
+  },
+  'audit-proof': {
+    usage: ['trooth audit-proof <bundle.json> [--json]'],
+    about: [
+      'Audit a TROOTH-RFC-003 proof bundle locally and offline. Checks pre-registration SHA-256 integrity, at least two distinct external witness cosignatures, zero dropped runs, and recomputes Wilson 95% confidence intervals, McNemar mid-p values, Holm-Bonferroni adjusted p-values, and Fleiss kappa (>= 0.85 gate).',
+    ],
+    flags: [
+      ['--json', 'one JSON document on stdout; diagnostics on stderr'],
+    ],
+    exits: [
+      ['0', 'all offline audit checks and statistical gates passed'],
+      ['2', 'usage error, missing bundle path, or unreadable JSON'],
+      ['9', 'one or more audit checks or statistical gates failed'],
+      SEVEN,
+    ],
+    examples: ['trooth audit-proof bundle.json', 'trooth audit-proof bundle.json --json'],
   },
 };
 
@@ -3820,6 +3839,49 @@ async function delegationCmd() {
   return code;
 }
 
+function auditProofCmd() {
+  const { positional } = parseArgs('audit-proof');
+  if (positional.length !== 1) {
+    fail(EXIT.USAGE, 'trooth audit-proof requires one <bundle.json> path.');
+  }
+  const bundlePath = positional[0];
+  const bundle = readJsonFile(bundlePath, 'the audit proof bundle');
+  let result;
+  try {
+    result = auditProofBundle(bundle);
+  } catch (e) {
+    fail(EXIT.USAGE, `${bundlePath}: ${e && e.message ? e.message : e}`);
+  }
+  const code = result.ok ? EXIT.OK : EXIT.MISMATCH;
+  if (asJson) {
+    emitJson({ ok: result.ok, exit: code, bundle: bundlePath, checks: result.checks, stats: result.stats });
+    return code;
+  }
+  out(`${B}Audit proof${X}  ${bundlePath}  ${result.ok ? `${J}ok${X}` : `${R}failed${X}`}`);
+  const c = result.checks;
+  out(`  preregistration ${c.preregistration.ok ? `${J}ok${X}` : `${R}fail${X}`}  ${c.preregistration.detail}`);
+  out(`  witnesses       ${c.witnesses.ok ? `${J}ok${X}` : `${R}fail${X}`}  ${c.witnesses.detail}`);
+  out(`  dropped runs    ${c.zeroDroppedRuns.ok ? `${J}ok${X}` : `${R}fail${X}`}  ${c.zeroDroppedRuns.detail}`);
+  out(`  fleiss kappa    ${c.fleissKappa.ok ? `${J}ok${X}` : `${R}fail${X}`}  ${c.fleissKappa.detail}`);
+  if (!c.reportedStatsMatch.ok) {
+    out(`  reported stats  ${R}fail${X}  ${c.reportedStatsMatch.mismatches.length} mismatch(es)`);
+  }
+  if (result.stats.wilson.length) {
+    for (const w of result.stats.wilson) {
+      out(`  wilson 95%      ${w.name}: ${w.proportion.toFixed(4)} [${w.lower.toFixed(4)}, ${w.upper.toFixed(4)}] (${w.successes}/${w.trials})`);
+    }
+  }
+  if (result.stats.mcnemar.length) {
+    for (const m of result.stats.mcnemar) {
+      out(`  mcnemar mid-p   ${m.name}: ${m.midP.toExponential(4)} (b=${m.b}, c=${m.c})`);
+    }
+  }
+  if (result.stats.holmBonferroni.length) {
+    out(`  holm-bonferroni [${result.stats.holmBonferroni.map((p) => p.toExponential(4)).join(', ')}]`);
+  }
+  return code;
+}
+
 function guardHookUsage(why) { diag(`trooth guard: ${why}`); return 2; }
 
 /** Set for `trooth guard hook`: Claude Code lets the tool run on any exit but 0 and 2. */
@@ -3865,6 +3927,7 @@ async function main() {
   if (cmd === 'declare') return declareCmd();
   if (cmd === 'evidence') return evidenceCmd();
   if (cmd === 'delegation') return delegationCmd();
+  if (cmd === 'audit-proof') return auditProofCmd();
   if (Object.prototype.hasOwnProperty.call(RETIRED, cmd)) {
     fail(EXIT.USAGE, `\`trooth ${cmd}\` is retired. ${RETIRED[cmd]} Run \`trooth --help\`.`);
   }
