@@ -204,6 +204,7 @@ import { verifyEvidence, verifyDelegationReceipt, verifyLogCommitment, commitmen
 import { homedir } from 'node:os';
 import { AGENT_COMMANDS, AGENT_HELP, agentMain, helpAsked, updateNotice } from './lib/agent.mjs';
 import { auditProofBundle } from './lib/audit-proof.mjs';
+import { runProofHarness } from './lib/proof-harness.mjs';
 import { join, relative, extname, basename, dirname } from 'node:path';
 
 // The record projection, GET /api/network/profile, is served by the website:
@@ -351,6 +352,7 @@ const FLAGS = {
   evidence: { bool: ['--json', '--online', '--log'], value: ['--keys', '--protocol', '--reference', '--log-index'] },
   delegation: { bool: ['--json', '--log'], value: ['--keys', '--delegation', '--log-index'] },
   'audit-proof': { bool: ['--json'], value: [] },
+  'run-proof': { bool: ['--json'], value: ['--out'] },
 };
 
 /** Commands that existed in an earlier release and are gone. Naming them explicitly
@@ -430,6 +432,7 @@ ${B}Usage${X}
   trooth status [--json]    Whether trooth.co, the API, Semanto and the MCP server answer, and recent incidents
   trooth harness [show|status|run|kappa] <id>   The frozen measurement harnesses and their cost estimates; run needs the founder's approval token
   trooth audit-proof <bundle.json> [--json]   Offline audit of an RFC-003 proof bundle and its statistical recomputations
+  trooth run-proof <config.json> [--out bundle.json] [--json]   Run the 4-layer RFC-003 causal proof harness and emit an auditable bundle
   trooth <command> --help   A command's usage, flags and exit codes (also: trooth help <command>)
   trooth --help | --version
 
@@ -1169,6 +1172,23 @@ const COMMAND_HELP = {
       SEVEN,
     ],
     examples: ['trooth audit-proof bundle.json', 'trooth audit-proof bundle.json --json'],
+  },
+  'run-proof': {
+    usage: ['trooth run-proof <config.json> [--out <bundle.json>] [--json]'],
+    about: [
+      'Run the automated 4-layer TROOTH-RFC-003 causal proof harness locally. Evaluates paired agent runs (HR1/AP50), fresh-domain before/after delta (HR2), tracer-fact recall and latency (HR3), 200-answer 3-family judge calibration with a Fleiss kappa >= 0.85 fail-closed gate (HR4/E9), and optional 3-group staggered canary DID, emitting a bundle that passes trooth audit-proof.',
+    ],
+    flags: [
+      ['--out <path>', 'write the generated proof bundle JSON to this file path'],
+      ['--json', 'one JSON document on stdout; diagnostics on stderr'],
+    ],
+    exits: [
+      ['0', 'all four layers and offline audit gates passed (including Fleiss kappa >= 0.85)'],
+      ['2', 'usage error, missing config path, or invalid config JSON'],
+      ['9', 'fail closed: Fleiss kappa < 0.85 or one or more audit gates failed'],
+      SEVEN,
+    ],
+    examples: ['trooth run-proof proof-config.json --out bundle.json', 'trooth run-proof proof-config.json --json'],
   },
 };
 
@@ -3882,6 +3902,56 @@ function auditProofCmd() {
   return code;
 }
 
+function runProofCmd() {
+  const { flags, positional } = parseArgs('run-proof');
+  if (positional.length !== 1) {
+    fail(EXIT.USAGE, 'trooth run-proof requires one <config.json> path.');
+  }
+  const configPath = positional[0];
+  const config = readJsonFile(configPath, 'the proof harness config');
+  let result;
+  try {
+    result = runProofHarness(config);
+  } catch (e) {
+    fail(EXIT.USAGE, `${configPath}: ${e && e.message ? e.message : e}`);
+  }
+  const outPath = flags['--out'] || null;
+  if (outPath) {
+    try {
+      const parent = dirname(outPath);
+      if (parent && parent !== '.') mkdirSync(parent, { recursive: true });
+      writeFileSync(outPath, JSON.stringify(result.bundle, null, 2) + '\n', 'utf8');
+    } catch (e) {
+      fail(EXIT.USAGE, `could not write proof bundle to ${outPath}: ${e && e.message ? e.message : e}`);
+    }
+  }
+  const code = result.passed ? EXIT.OK : EXIT.MISMATCH;
+  if (asJson) {
+    emitJson({
+      ok: result.passed,
+      passed: result.passed,
+      exit: code,
+      config: configPath,
+      out: outPath,
+      bundle: result.bundle,
+      audit: result.audit,
+    });
+    return code;
+  }
+  out(`${B}Proof harness${X}  ${configPath}  ${result.passed ? `${J}passed${X}` : `${R}failed${X}`}`);
+  out(`  HR1 paired      delta ${result.layers.pairedAgent.delta.toFixed(4)}  mid-p ${result.layers.pairedAgent.mcnemar.midP.toExponential(4)}`);
+  out(`  HR2 fresh       delta ${result.layers.freshDomain.delta.toFixed(4)}`);
+  out(`  HR3 tracer      recall ${result.layers.tracerFacts.recall.toFixed(4)} (${result.layers.tracerFacts.adoptedCount}/${result.layers.tracerFacts.totalPlanted})`);
+  out(`  HR4 kappa       ${result.layers.judgeCalibration.fleiss.kappa.toFixed(4)} (gate >= ${result.layers.judgeCalibration.threshold})  ${result.layers.judgeCalibration.passed ? `${J}ok${X}` : `${R}fail${X}`}`);
+  if (result.layers.staggeredCanary) {
+    out(`  DID canary      ATT ${result.layers.staggeredCanary.att.toFixed(4)}  pre-trend ${result.layers.staggeredCanary.preTrendDelta.toFixed(4)}`);
+  }
+  if (outPath) {
+    out(`  bundle          ${outPath}`);
+  }
+  return code;
+}
+
 function guardHookUsage(why) { diag(`trooth guard: ${why}`); return 2; }
 
 /** Set for `trooth guard hook`: Claude Code lets the tool run on any exit but 0 and 2. */
@@ -3928,6 +3998,7 @@ async function main() {
   if (cmd === 'evidence') return evidenceCmd();
   if (cmd === 'delegation') return delegationCmd();
   if (cmd === 'audit-proof') return auditProofCmd();
+  if (cmd === 'run-proof') return runProofCmd();
   if (Object.prototype.hasOwnProperty.call(RETIRED, cmd)) {
     fail(EXIT.USAGE, `\`trooth ${cmd}\` is retired. ${RETIRED[cmd]} Run \`trooth --help\`.`);
   }
