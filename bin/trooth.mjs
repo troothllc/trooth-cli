@@ -201,6 +201,7 @@ import { generateDeclarationKey, readPrivateJwk, publicJwkOf, buildDeclaration, 
 import { ID_TYPES } from './lib/ids.mjs';
 import { SECTION_NAMES, SECTION_OF_CATEGORY, parseSectionArgs, buildSections, renderText, renderMarkdown } from './lib/profile.mjs';
 import { verifyEvidence, verifyDelegationReceipt, verifyLogCommitment, commitmentFromLogEntry, extractJws, EvidenceInputError, PUBLIC_STATES } from './lib/evidence.mjs';
+import { exportMindsReceipt, checkMindsReceipt, MindsReceiptError } from './lib/minds-receipt.mjs';
 import { homedir } from 'node:os';
 import { AGENT_COMMANDS, AGENT_HELP, agentMain, helpAsked, updateNotice } from './lib/agent.mjs';
 import { join, relative, extname, basename, dirname } from 'node:path';
@@ -349,6 +350,7 @@ const FLAGS = {
   guard: { bool: ['--json', '--offline'], value: ['--policy', '--tool', '--host', '--args', '--cache', '--max-age', '--base', '--log-vkey', '--timeout-ms'], multi: ['--witness'] },
   evidence: { bool: ['--json', '--online', '--log'], value: ['--keys', '--protocol', '--reference', '--log-index'] },
   delegation: { bool: ['--json', '--log'], value: ['--keys', '--delegation', '--log-index'] },
+  minds: { bool: ['--json'], value: ['--out'] },
 };
 
 /** Commands that existed in an earlier release and are gone. Naming them explicitly
@@ -418,6 +420,8 @@ ${B}Usage${X}
   trooth declare check <domain> | --file <path>   Check a domain's signed declaration and its DNS pin
   trooth evidence verify <file|-> [--keys <file>] [--online] [--log]   Check an action evidence reference Trooth signed
   trooth delegation verify <file|-> [--keys <file>] [--log]   Check a delegation receipt Trooth signed
+  trooth minds export-receipt <domain> [--out <file.json>]   Export an offline minds.json receipt bundle
+  trooth minds check-receipt <bundle.json> [--json]   Check an offline minds.json receipt bundle with no network
   trooth semanto [<tool>] [--name value]   Run a Semanto MCP tool (no tool: list them). Alias: semanto <tool>
   trooth network [<tool>] [--name value]   Run a Trooth Network MCP tool (no tool: list them)
   trooth api [-X METHOD] <path> [--data JSON] [--jq EXPR]   Call any api.trooth.co or trooth.co route
@@ -1151,6 +1155,63 @@ const COMMAND_HELP = {
     ],
     examples: ['trooth delegation verify delegation.json', 'trooth delegation verify receipt.jws --keys keys.json --json', 'trooth delegation verify delegation.json --log'],
   },
+  minds: {
+    usage: ['trooth minds export-receipt <domain> [--out <file.json>] [--json]', 'trooth minds check-receipt <bundle.json> [--json]'],
+    about: [
+      'Export and check air-gapped offline receipt bundles for the minds Open Standard v1.0.',
+      'export-receipt bundles /.well-known/minds.json, keys, revocations, _minds TXT DNS records, and public receipt checkpoints into one deterministic JSON artifact. check-receipt runs 100% offline with zero network calls.',
+    ],
+    flags: [
+      ['--out <file.json>', 'export-receipt: write the offline receipt bundle JSON to this file'],
+      ['--json', 'one JSON document on stdout'],
+    ],
+    exits: [
+      ['0', 'export-receipt: bundle written; check-receipt: all offline checks passed'],
+      ['2', 'usage error: missing subcommand, invalid domain, unreadable file, or unknown flag'],
+      ['3', `export-receipt: upstream fetch failed; ${THREE_INTERNAL}`],
+      ['8', 'check-receipt: Ed25519 signature check failed, public key missing/mismatched, or key revoked'],
+      ['9', 'check-receipt: bundle digest, JCS payload digest, declarative safety, or public receipt checkpoint check failed'],
+      SEVEN,
+    ],
+    examples: [
+      'trooth minds export-receipt example.com --out example-receipt.json',
+      'trooth minds check-receipt example-receipt.json --json',
+    ],
+  },
+  'minds export-receipt': {
+    usage: ['trooth minds export-receipt <domain> [--out <file.json>] [--json]'],
+    about: [
+      'Fetch https://<domain>/.well-known/minds.json, its keys and revocations snapshots, its _minds.<domain> TXT DNS record, and its public_receipt.log_url checkpoint snapshot into a self-contained minds.offline-receipt.v1 JSON bundle.',
+    ],
+    flags: [
+      ['--out <file.json>', 'write the bundle JSON to this path instead of printing the raw bundle to stdout'],
+      ['--json', 'print JSON output on stdout'],
+    ],
+    exits: [
+      ['0', 'bundle exported'],
+      ['2', 'usage error: missing or invalid domain, or unknown flag'],
+      ['3', `upstream fetch failed; ${THREE_INTERNAL}`],
+      SEVEN,
+    ],
+    examples: ['trooth minds export-receipt example.com --out receipt.json'],
+  },
+  'minds check-receipt': {
+    usage: ['trooth minds check-receipt <bundle.json> [--json]'],
+    about: [
+      'Check a minds.offline-receipt.v1 bundle 100% offline with zero network or DNS calls: bundle_sha256 integrity, RFC 8785 JCS payload_sha256, Ed25519 signature, key revocation, declarative-only safety, and public receipt checkpoint presence.',
+    ],
+    flags: [
+      ['--json', 'one JSON document on stdout'],
+    ],
+    exits: [
+      ['0', 'all offline checks passed'],
+      ['2', 'usage error: missing file, unreadable file, invalid JSON, or unknown flag'],
+      ['8', 'Ed25519 signature check failed, public key missing/mismatched, or key revoked'],
+      ['9', 'bundle digest, JCS payload digest, declarative safety, or public receipt checkpoint check failed'],
+      SEVEN,
+    ],
+    examples: ['trooth minds check-receipt receipt.json', 'trooth minds check-receipt receipt.json --json'],
+  },
 };
 
 /** The help for `trooth <key>`: usage, what it does, flags, exit codes, examples. */
@@ -1193,7 +1254,7 @@ function commandHelpText(key) {
 }
 
 /** The commands that take a subcommand, and how each finds it in argv. */
-const SUBCOMMANDS = { log: ['checkpoint', 'monitor', 'receipt'], guard: ['decide', 'hook', 'ci', 'cache'], declare: ['init', 'sign', 'check'], evidence: ['verify'], delegation: ['verify'] };
+const SUBCOMMANDS = { log: ['checkpoint', 'monitor', 'receipt'], guard: ['decide', 'hook', 'ci', 'cache'], declare: ['init', 'sign', 'check'], evidence: ['verify'], delegation: ['verify'], minds: ['export-receipt', 'check-receipt'] };
 
 /**
  * Whether argv asks for a command's help (--help or -h anywhere before `--`,
@@ -3820,6 +3881,92 @@ async function delegationCmd() {
   return code;
 }
 
+async function mindsCmd() {
+  const { flags, positional } = parseArgs('minds');
+  const sub = positional[0];
+  const rest = positional.slice(1);
+  if (!['export-receipt', 'check-receipt'].includes(sub)) {
+    fail(EXIT.USAGE, 'trooth minds takes export-receipt or check-receipt. Run `trooth minds --help`.');
+  }
+  const allowed = {
+    'export-receipt': ['--json', '--out'],
+    'check-receipt': ['--json'],
+  }[sub];
+  for (const f of Object.keys(flags)) {
+    if (!allowed.includes(f)) fail(EXIT.USAGE, `${f} is not a flag of \`trooth minds ${sub}\`. Its flags: ${allowed.join(', ')}. Run \`trooth minds ${sub} --help\`.`);
+  }
+
+  if (sub === 'export-receipt') {
+    if (rest.length !== 1) fail(EXIT.USAGE, 'trooth minds export-receipt needs one <domain>. Run `trooth minds export-receipt --help`.');
+    const domain = rest[0];
+    let bundle;
+    try {
+      bundle = await exportMindsReceipt(domain, { timeoutMs: TIMEOUT_MS, userAgent: `trooth-cli/${VERSION}` });
+    } catch (e) {
+      if (e instanceof MindsReceiptError && e.code === 'INVALID_DOMAIN') fail(EXIT.USAGE, e.message);
+      fail(EXIT.UPSTREAM, `could not export minds receipt for ${domain}: ${e && e.message ? e.message : e}`);
+    }
+    const serialized = JSON.stringify(bundle, null, 2) + '\n';
+    if (flags['--out']) {
+      try {
+        mkdirSync(dirname(flags['--out']), { recursive: true });
+        writeFileSync(flags['--out'], serialized, 'utf8');
+      } catch (e) {
+        fail(EXIT.USAGE, `could not write ${flags['--out']}: ${e && e.code ? e.code : e}`);
+      }
+      if (asJson) {
+        emitJson({ ok: true, out: flags['--out'], format: bundle.format, domain: bundle.domain, exported_at: bundle.exported_at, bundle_sha256: bundle.bundle_sha256 });
+      } else {
+        out(`${J}exported${X}  ${flags['--out']}`);
+        out(`  format       ${bundle.format}`);
+        out(`  domain       ${bundle.domain}`);
+        out(`  exported_at  ${bundle.exported_at}`);
+        out(`  bundle_sha   ${D}${bundle.bundle_sha256}${X}`);
+      }
+    } else {
+      outAlways(serialized.trimEnd());
+    }
+    return EXIT.OK;
+  }
+
+  // sub === 'check-receipt' (100% offline: zero network or DNS calls)
+  if (rest.length !== 1) fail(EXIT.USAGE, 'trooth minds check-receipt needs one <bundle.json>. Run `trooth minds check-receipt --help`.');
+  const filePath = rest[0];
+  let raw;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch (e) {
+    fail(EXIT.USAGE, `could not read ${filePath}: ${e && e.code ? e.code : e}`);
+  }
+  let bundle;
+  try {
+    bundle = JSON.parse(raw);
+  } catch (e) {
+    fail(EXIT.USAGE, `${filePath} is not valid JSON: ${e && e.message ? e.message : e}`);
+  }
+
+  const result = checkMindsReceipt(bundle);
+  let code = EXIT.OK;
+  if (!result.ok) {
+    const keyOrSigFailed = !result.checks.ed25519_signature.ok || !result.checks.key_revocation.ok;
+    code = keyOrSigFailed ? EXIT.NOT_TRUSTED : EXIT.MISMATCH;
+  }
+  if (asJson) {
+    emitJson({ ...result, exit: code });
+    return code;
+  }
+  out(`${B}minds offline receipt${X}  ${result.domain ?? '(unknown domain)'}  ${result.ok ? `${J}valid${X}` : `${R}invalid${X}`}`);
+  out(`  format       ${result.format ?? 'missing'}`);
+  out(`  exported_at  ${result.exported_at ?? 'missing'}`);
+  out(`  bundle_sha   ${D}${result.bundle_sha256 ?? 'missing'}${X}`);
+  out(`  payload_sha  ${D}${result.payload_sha256 ?? 'missing'}${X}`);
+  out(`  kid          ${result.kid ?? 'missing'}${result.key_source ? `  ${D}(${result.key_source})${X}` : ''}`);
+  for (const [name, c] of Object.entries(result.checks)) {
+    out(`  ${c.ok ? `${J}pass${X}` : `${R}fail${X}`}         ${name}${c.detail ? `  ${D}${c.detail}${X}` : ''}`);
+  }
+  return code;
+}
+
 function guardHookUsage(why) { diag(`trooth guard: ${why}`); return 2; }
 
 /** Set for `trooth guard hook`: Claude Code lets the tool run on any exit but 0 and 2. */
@@ -3865,6 +4012,7 @@ async function main() {
   if (cmd === 'declare') return declareCmd();
   if (cmd === 'evidence') return evidenceCmd();
   if (cmd === 'delegation') return delegationCmd();
+  if (cmd === 'minds') return mindsCmd();
   if (Object.prototype.hasOwnProperty.call(RETIRED, cmd)) {
     fail(EXIT.USAGE, `\`trooth ${cmd}\` is retired. ${RETIRED[cmd]} Run \`trooth --help\`.`);
   }
