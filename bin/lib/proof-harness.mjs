@@ -141,7 +141,7 @@ export function evaluateFreshDomainLayer(input) {
 export function evaluateTracerFactLayer(events) {
   const list = Array.isArray(events) ? events : (events && Array.isArray(events.facts) ? events.facts : null);
   if (!list || list.length === 0) {
-    throw new TypeError('evaluateTracerFactLayer requires a non-empty array of tracer fact records.');
+    throw new TypeError('evaluateTracerFactLayer requires a non-empty array of probe marker records.');
   }
 
   const seenIds = new Set();
@@ -151,11 +151,11 @@ export function evaluateTracerFactLayer(events) {
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
     if (!item || typeof item !== 'object') {
-      throw new TypeError(`Tracer fact at index ${i} must be an object.`);
+      throw new TypeError(`Probe marker at index ${i} must be an object.`);
     }
     const id = String(item.id ?? `tracer_${i}`);
     if (seenIds.has(id)) {
-      throw new RangeError(`Duplicate tracer fact id "${id}".`);
+      throw new RangeError(`Duplicate probe marker id "${id}".`);
     }
     seenIds.add(id);
 

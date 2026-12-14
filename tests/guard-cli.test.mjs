@@ -87,7 +87,7 @@ test('guard decide: usage errors exit 2 (bad policy, failMode allow, missing fla
     [['guard', 'decide', '--policy', policyFile(), '--tool', 'x', '--args', '{bad'], /--args is not valid JSON/],
     [['guard', 'decide', '--policy', policyFile(), '--tool', 'x', '--bogus'], /unknown flag --bogus/],
     [['guard', 'decide', '--policy', policyFile(), '--tool', 'x', '--offline'], /needs --cache/],
-    [['guard', 'nope'], /takes decide, hook, ci or cache/],
+    [['guard', 'nope'], /takes decide, hook, ci, cache or stage-c/],
   ];
   for (const [args, re] of cases) {
     const r = await run(args);

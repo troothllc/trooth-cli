@@ -48,6 +48,24 @@
       "types": "./types/guard-adapters.d.ts",
       "default": "./bin/lib/guard/errors.mjs"
     },
+    "./guard/lexical-normalizer": {
+      "default": "./bin/lib/lexical-normalizer.mjs"
+    },
+    "./guard/slot-guard": {
+      "default": "./bin/lib/slot-guard.mjs"
+    },
+    "./guard/conformal-guard": {
+      "default": "./bin/lib/conformal-guard.mjs"
+    },
+    "./guard/premise-grounder": {
+      "default": "./bin/lib/premise-grounder.mjs"
+    },
+    "./guard/entity-router": {
+      "default": "./bin/lib/entity-router.mjs"
+    },
+    "./guard/citation-guard": {
+      "default": "./bin/lib/citation-guard.mjs"
+    },
     "./declaration": {
       "types": "./types/declaration.d.ts",
       "default": "./bin/lib/declaration.mjs"

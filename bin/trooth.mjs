@@ -195,7 +195,7 @@ import { statementId } from './lib/ids.mjs';
 import { hashTool, manifestOf, diffTools, listTools } from './lib/mcp-tools.mjs';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { loadPolicy as loadGuardPolicy, createGuard, PolicyError } from './lib/guard.mjs';
+import { loadPolicy as loadGuardPolicy, createGuard, PolicyError, runStageCGuardPipeline } from './lib/guard.mjs';
 import { addedLines, scanLines } from './lib/guard-ci.mjs';
 import { generateDeclarationKey, readPrivateJwk, publicJwkOf, buildDeclaration, checkDeclaration, fetchDeclaration, readKeyPin, pinStatus, pinLine, isSignatureProblem, readRecordHead, recordBindingState, DeclarationError, DECLARATION_PATH, MAX_VALIDITY_DAYS, DEFAULT_VALIDITY_DAYS, DOH_URL, keyIdFor, jwkThumbprint } from './lib/declaration.mjs';
 import { ID_TYPES } from './lib/ids.mjs';
@@ -857,6 +857,7 @@ const COMMAND_HELP = {
       'trooth guard hook --policy <file>',
       'trooth guard ci --policy <file> [--base <ref>] [paths...]',
       'trooth guard cache --policy <file> --cache <dir> <domain>...',
+      'trooth guard stage-c <input.json> [--json]',
     ],
     about: [
       'The pre-execution guardrail (docs/GUARD.md): allow, hold or deny one action an agent is about to',
@@ -949,6 +950,7 @@ const COMMAND_HELP = {
   'guard cache': {
     usage: [
       'trooth guard cache --policy <file> --cache <dir> <domain>...',
+      'trooth guard stage-c <input.json> [--json]',
       '                   [--log-vkey <key>] [--witness <vkey>]... [--timeout-ms <ms>] [--json]',
     ],
     about: ['Reads and checks the signed records for each domain and saves them as bundles in <dir>, for guard decide --offline.'],
@@ -966,6 +968,21 @@ const COMMAND_HELP = {
       SEVEN,
     ],
     examples: ['trooth guard cache --policy policy.yaml --cache .trooth-cache trooth.co'],
+  },
+  'guard stage-c': {
+    usage: ['trooth guard stage-c <input.json> [--json]'],
+    about: [
+      'Run the unified Stage C guard pipeline (lexical normalization, entity routing, premise grounding, slot guard, dual-NLI Mode C conformal check, and citation guard) against a JSON input file.',
+    ],
+    flags: [
+      ['--json', 'one JSON document on stdout; diagnostics on stderr'],
+    ],
+    exits: [
+      ['0', 'allow: all Stage C checks passed'],
+      ['2', 'usage error, missing input path, or invalid JSON'],
+      ['21', 'block: one or more Stage C gates blocked the draft'],
+    ],
+    examples: ['trooth guard stage-c input.json --json'],
   },
   declare: {
     usage: [
@@ -1232,7 +1249,7 @@ function commandHelpText(key) {
 }
 
 /** The commands that take a subcommand, and how each finds it in argv. */
-const SUBCOMMANDS = { log: ['checkpoint', 'monitor', 'receipt'], guard: ['decide', 'hook', 'ci', 'cache'], declare: ['init', 'sign', 'check'], evidence: ['verify'], delegation: ['verify'] };
+const SUBCOMMANDS = { log: ['checkpoint', 'monitor', 'receipt'], guard: ['decide', 'hook', 'ci', 'cache', 'stage-c'], declare: ['init', 'sign', 'check'], evidence: ['verify'], delegation: ['verify'] };
 
 /**
  * Whether argv asks for a command's help (--help or -h anywhere before `--`,
@@ -3321,7 +3338,21 @@ async function guardCmd() {
     if (rest.length) return guardHookUsage(`unexpected argument: ${rest.join(' ')}`);
     return guardHook(flags);
   }
-  if (!['decide', 'ci', 'cache'].includes(sub)) fail(EXIT.USAGE, 'trooth guard takes decide, hook, ci or cache. Try: trooth guard decide --policy policy.yaml --tool payments.create_payout --host api.payments.example, or trooth guard --help');
+  if (sub === 'stage-c') {
+    if (rest.length !== 1) fail(EXIT.USAGE, 'trooth guard stage-c requires one <input.json> path.');
+    const input = readJsonFile(rest[0], 'the Stage C guard input');
+    let result;
+    try { result = await runStageCGuardPipeline(input); }
+    catch (e) { fail(EXIT.USAGE, `${rest[0]}: ${e && e.message ? e.message : e}`); }
+    if (asJson) {
+      emitJson(result);
+    } else {
+      out(`${B}Stage C guard${X}  ${result.allowed ? `${J}allow${X}` : `${R}block${X}`}${result.reasons.length ? `  (${result.reasons.join(', ')})` : ''}`);
+      out(`  digest  ${result.pipelineDigest}`);
+    }
+    return result.allowed ? EXIT.OK : EXIT.GUARD_DENY;
+  }
+  if (!['decide', 'ci', 'cache'].includes(sub)) fail(EXIT.USAGE, 'trooth guard takes decide, hook, ci, cache or stage-c. Try: trooth guard decide --policy policy.yaml --tool payments.create_payout --host api.payments.example, or trooth guard --help');
   let guard;
   try { guard = await guardFromFlags(flags, { needCache: sub === 'cache' }); }
   catch (e) { fail(EXIT.USAGE, e.message); }

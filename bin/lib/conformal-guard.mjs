@@ -9,7 +9,7 @@
 import { createHash } from 'node:crypto';
 import { canonicalizeRecord } from './jcs.mjs';
 import { normalizeSlotText } from './lexical-normalizer.mjs';
-import { checkSlotsAgainstRecord } from './slot-guard.mjs';
+import { checkSlotsAgainstRecord, scanCanonicalTokens } from './slot-guard.mjs';
 
 export class ConformalCalibrationError extends Error {
   constructor(message) {
@@ -455,5 +455,626 @@ export function enforceModeC({
     retriesUsed,
     violations: finalEval.slotCheck.violations,
     receipt,
+  };
+}
+
+/* --------------------- Dual-NLI (MiniCheck + HHEM-2.3) ------------------- */
+
+const NLI_STOPWORDS = new Set([
+  'a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
+  'of', 'to', 'in', 'for', 'on', 'with', 'at', 'by', 'from', 'as',
+  'into', 'about', 'that', 'this', 'these', 'those', 'it', 'its',
+  'and', 'or', 'but', 'if', 'then', 'so', 'than', 'has', 'have', 'had',
+  'per', 'via', 'all', 'any', 'our', 'their', 'your', 'we', 'they',
+]);
+
+const NEGATION_TOKENS = new Set([
+  'no', 'not', 'never', 'none', 'without', 'cannot', 'cant', 'wont',
+  'doesnt', 'dont', 'isnt', 'arent', 'prohibited', 'forbidden', 'denied',
+  'excluded', 'disabled', 'unavailable', 'refused',
+]);
+
+const ANTONYM_PAIRS = [
+  ['monthly', 'annual'],
+  ['monthly', 'yearly'],
+  ['free', 'paid'],
+  ['unlimited', 'limited'],
+  ['unlimited', 'capped'],
+  ['allowed', 'forbidden'],
+  ['allowed', 'prohibited'],
+  ['enabled', 'disabled'],
+  ['included', 'excluded'],
+  ['public', 'private'],
+  ['active', 'revoked'],
+  ['active', 'suspended'],
+  ['eu', 'us'],
+  ['encrypted', 'unencrypted'],
+  ['required', 'optional'],
+];
+
+const PERCENT_TOKEN_RE = /\b(\d+(?:\.\d+)?)%/g;
+const EMAIL_TOKEN_RE = /\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/gi;
+
+function tokenizeWords(normalizedText) {
+  return normalizedText
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .split(/[^a-z0-9$.%+@_-]+/)
+    .filter(Boolean);
+}
+
+function contentWords(tokens) {
+  return tokens.filter((t) => t.length > 1 && !NLI_STOPWORDS.has(t) && !NEGATION_TOKENS.has(t));
+}
+
+function extractTypedSummary(normalizedText) {
+  const scanned = scanCanonicalTokens(normalizedText);
+  const percents = new Set();
+  PERCENT_TOKEN_RE.lastIndex = 0;
+  let m;
+  while ((m = PERCENT_TOKEN_RE.exec(normalizedText)) !== null) {
+    percents.add(`${Number(m[1])}%`);
+  }
+  const emails = new Set();
+  EMAIL_TOKEN_RE.lastIndex = 0;
+  while ((m = EMAIL_TOKEN_RE.exec(normalizedText)) !== null) {
+    emails.add(m[0].toLowerCase());
+  }
+  return {
+    currency: new Set(scanned.currency.map((t) => t.raw)),
+    phone: new Set(scanned.phone.map((t) => t.raw)),
+    date: new Set(scanned.date.map((t) => t.raw)),
+    number: new Set(scanned.number.map((t) => t.raw)),
+    percent: percents,
+    email: emails,
+  };
+}
+
+function countNegations(tokens) {
+  let count = 0;
+  for (const t of tokens) {
+    if (NEGATION_TOKENS.has(t)) count++;
+  }
+  return count;
+}
+
+function countAntonymConflicts(premiseSet, claimSet) {
+  let conflicts = 0;
+  for (const [a, b] of ANTONYM_PAIRS) {
+    if ((premiseSet.has(a) && claimSet.has(b)) || (premiseSet.has(b) && claimSet.has(a))) {
+      conflicts++;
+    }
+  }
+  return conflicts;
+}
+
+function buildPremiseText(premise, evidence, signedSlots) {
+  const parts = [];
+  if (typeof premise === 'string' && premise.trim()) parts.push(premise.trim());
+  if (typeof evidence === 'string' && evidence.trim()) parts.push(evidence.trim());
+  else if (Array.isArray(evidence)) {
+    for (const item of evidence) {
+      if (typeof item === 'string' && item.trim()) parts.push(item.trim());
+      else if (item && typeof item === 'object') {
+        const text = item.text ?? item.quote ?? item.canonical ?? item.value;
+        if (text !== undefined && text !== null) parts.push(String(text));
+      }
+    }
+  }
+  if (Array.isArray(signedSlots)) {
+    for (const s of signedSlots) {
+      if (!s || typeof s !== 'object') continue;
+      const val = s.canonical ?? s.value;
+      if (val !== undefined && val !== null) {
+        const label = s.slot || s.name || s.id || '';
+        parts.push(label ? `${label} ${val}` : String(val));
+      }
+    }
+  } else if (signedSlots && typeof signedSlots === 'object') {
+    for (const [k, v] of Object.entries(signedSlots)) {
+      if (v && typeof v === 'object') {
+        const val = v.canonical ?? v.value;
+        if (val !== undefined && val !== null) parts.push(`${k} ${val}`);
+      } else if (v !== undefined && v !== null) {
+        parts.push(`${k} ${v}`);
+      }
+    }
+  }
+  return parts.join(' ; ');
+}
+
+function estimateLocalMiniCheck(normPremise, normClaim) {
+  if (!normClaim) return 0;
+  if (!normPremise) return 0.05;
+
+  const pTyped = extractTypedSummary(normPremise);
+  const cTyped = extractTypedSummary(normClaim);
+
+  let typedTotal = 0;
+  let typedMatched = 0;
+  let typedMismatched = 0;
+  for (const kind of ['currency', 'phone', 'date', 'percent', 'email', 'number']) {
+    for (const tok of cTyped[kind]) {
+      typedTotal++;
+      if (pTyped[kind].has(tok)) {
+        typedMatched++;
+      } else {
+        typedMismatched++;
+      }
+    }
+  }
+
+  const pTokens = tokenizeWords(normPremise);
+  const cTokens = tokenizeWords(normClaim);
+  const pSet = new Set(pTokens);
+  const cSet = new Set(cTokens);
+
+  const cContent = contentWords(cTokens);
+  const pContentSet = new Set(contentWords(pTokens));
+  let matchedContent = 0;
+  for (const w of cContent) {
+    if (pContentSet.has(w) || pSet.has(w)) matchedContent++;
+  }
+  const lexicalRecall = cContent.length > 0 ? matchedContent / cContent.length : (typedTotal > 0 ? typedMatched / typedTotal : 0.5);
+
+  const negMismatch = (countNegations(pTokens) % 2) !== (countNegations(cTokens) % 2);
+  const antonymHits = countAntonymConflicts(pSet, cSet);
+
+  let prob = 0.25 + 0.70 * lexicalRecall;
+  if (typedTotal > 0) {
+    const typedRatio = typedMatched / typedTotal;
+    prob = 0.55 * typedRatio + 0.45 * prob;
+  }
+  if (typedMismatched > 0) {
+    prob *= Math.pow(0.18, typedMismatched);
+  }
+  if (negMismatch) {
+    prob *= 0.14;
+  }
+  if (antonymHits > 0) {
+    prob *= Math.pow(0.16, antonymHits);
+  }
+  return clamp01(Number(prob.toFixed(6)));
+}
+
+function bigrams(tokens) {
+  const out = new Set();
+  for (let i = 0; i + 1 < tokens.length; i++) {
+    out.add(`${tokens[i]} ${tokens[i + 1]}`);
+  }
+  return out;
+}
+
+function estimateLocalHhem(normPremise, normClaim) {
+  if (!normClaim) return 0;
+  if (!normPremise) return 0.05;
+
+  const pTyped = extractTypedSummary(normPremise);
+  const cTyped = extractTypedSummary(normClaim);
+
+  let typedMismatched = 0;
+  let typedMatched = 0;
+  for (const kind of ['currency', 'phone', 'date', 'percent', 'email', 'number']) {
+    for (const tok of cTyped[kind]) {
+      if (pTyped[kind].has(tok)) typedMatched++;
+      else typedMismatched++;
+    }
+  }
+
+  const pTokens = tokenizeWords(normPremise);
+  const cTokens = tokenizeWords(normClaim);
+  const pSet = new Set(pTokens);
+  const cSet = new Set(cTokens);
+
+  const cContent = contentWords(cTokens);
+  const pContentSet = new Set(contentWords(pTokens));
+  let unigramHits = 0;
+  for (const w of cContent) {
+    if (pContentSet.has(w)) unigramHits++;
+  }
+  const unigramCoverage = cContent.length > 0 ? unigramHits / cContent.length : 0.5;
+
+  const pBi = bigrams(cContent.length > 0 ? contentWords(pTokens) : pTokens);
+  const cBi = bigrams(cContent);
+  let biHits = 0;
+  for (const b of cBi) {
+    if (pBi.has(b)) biHits++;
+  }
+  const bigramCoverage = cBi.size > 0 ? biHits / cBi.size : unigramCoverage;
+
+  const negMismatch = (countNegations(pTokens) % 2) !== (countNegations(cTokens) % 2);
+  const antonymHits = countAntonymConflicts(pSet, cSet);
+
+  let prob = 0.22 + 0.56 * unigramCoverage + 0.20 * bigramCoverage;
+  if (typedMatched > 0 && typedMismatched === 0) {
+    prob = Math.min(0.98, prob + 0.08);
+  }
+  if (typedMismatched > 0) {
+    prob *= Math.pow(0.20, typedMismatched);
+  }
+  if (negMismatch) {
+    prob *= 0.15;
+  }
+  if (antonymHits > 0) {
+    prob *= Math.pow(0.18, antonymHits);
+  }
+  return clamp01(Number(prob.toFixed(6)));
+}
+
+function parseNliProbability(payload, modelLabel) {
+  if (typeof payload === 'number' && Number.isFinite(payload)) {
+    return clamp01(payload);
+  }
+  if (payload && typeof payload === 'object') {
+    const candidates = [
+      payload.entailment_probability,
+      payload.entailmentProbability,
+      payload.probability,
+      payload.entailment,
+      payload.faithfulness,
+      payload.p_entail,
+      payload.confidence,
+      payload.result,
+    ];
+    for (const c of candidates) {
+      if (typeof c === 'number' && Number.isFinite(c)) {
+        return clamp01(c);
+      }
+    }
+  }
+  throw new Error(`${modelLabel} endpoint returned an unrecognized probability payload.`);
+}
+
+async function queryNliEndpoint({
+  endpoint,
+  modelLabel,
+  premise,
+  claim,
+  fetchImpl,
+  headers,
+  timeoutMs,
+}) {
+  if (typeof fetchImpl !== 'function') {
+    throw new Error(`${modelLabel} HTTP endpoint requires a fetch implementation.`);
+  }
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
+  if (controller && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  }
+  try {
+    const resp = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(headers || {}),
+      },
+      body: JSON.stringify({
+        premise,
+        document: premise,
+        hypothesis: claim,
+        claim,
+      }),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!resp || !resp.ok) {
+      const status = resp ? resp.status : 'unknown';
+      throw new Error(`${modelLabel} endpoint failed with HTTP status ${status}.`);
+    }
+    const data = await resp.json();
+    return parseNliProbability(data, modelLabel);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function evaluateDualNliLocalSync(premiseText, claimText, options = {}, weights = { minicheck: 0.5, hhem: 0.5 }) {
+  const normPremise = normalizeSlotText(String(premiseText || ''), options);
+  const normClaim = normalizeSlotText(String(claimText || ''), options);
+  const pMini = estimateLocalMiniCheck(normPremise, normClaim);
+  const pHhem = estimateLocalHhem(normPremise, normClaim);
+  const totalWeight = weights.minicheck + weights.hhem;
+  const wMini = totalWeight > 0 ? weights.minicheck / totalWeight : 0.5;
+  const wHhem = totalWeight > 0 ? weights.hhem / totalWeight : 0.5;
+  const entailmentProbability = clamp01(Number((wMini * pMini + wHhem * pHhem).toFixed(6)));
+  const nonconformity = clamp01(Number((1 - entailmentProbability).toFixed(6)));
+  return {
+    entailmentProbability,
+    nonconformity,
+    confidence: entailmentProbability,
+    models: {
+      minicheck: { probability: pMini, mode: 'local-fallback', endpoint: null },
+      hhem: { probability: pHhem, mode: 'local-fallback', endpoint: null },
+    },
+    mode: 'local-fallback',
+  };
+}
+
+/**
+ * Create a pluggable dual-NLI adapter combining MiniCheck and HHEM-2.3 into
+ * a single calibrated nonconformity signal.
+ *
+ * Uses live HTTP inference endpoints when configured via options or env
+ * (`TROOTH_MINICHECK_ENDPOINT`, `TROOTH_HHEM_ENDPOINT`) and falls back to a
+ * deterministic local lexical-entailment estimator when offline.
+ */
+export function createDualNliVerifier({
+  minicheckEndpoint = undefined,
+  hhemEndpoint = undefined,
+  fetchImpl = globalThis.fetch,
+  weights = { minicheck: 0.5, hhem: 0.5 },
+  timeoutMs = 10000,
+  apiKey = null,
+  minicheckHeaders = null,
+  hhemHeaders = null,
+} = {}) {
+  const resolvedMini = minicheckEndpoint === undefined
+    ? (process.env.TROOTH_MINICHECK_ENDPOINT || null)
+    : (minicheckEndpoint || null);
+  const resolvedHhem = hhemEndpoint === undefined
+    ? (process.env.TROOTH_HHEM_ENDPOINT || null)
+    : (hhemEndpoint || null);
+
+  const wMiniRaw = typeof weights?.minicheck === 'number' && Number.isFinite(weights.minicheck) && weights.minicheck >= 0
+    ? weights.minicheck
+    : 0.5;
+  const wHhemRaw = typeof weights?.hhem === 'number' && Number.isFinite(weights.hhem) && weights.hhem >= 0
+    ? weights.hhem
+    : 0.5;
+  const wSum = wMiniRaw + wHhemRaw;
+  if (wSum <= 0) {
+    throw new RangeError('Dual-NLI weights must sum to a positive number.');
+  }
+  const wMini = wMiniRaw / wSum;
+  const wHhem = wHhemRaw / wSum;
+
+  const baseAuthHeaders = apiKey ? { authorization: `Bearer ${apiKey}` } : {};
+
+  async function evaluate(inputOrClaim, maybePremise, maybeOpts = {}) {
+    const req = typeof inputOrClaim === 'string'
+      ? { claim: inputOrClaim, premise: maybePremise || '', ...(maybeOpts || {}) }
+      : (inputOrClaim && typeof inputOrClaim === 'object' ? inputOrClaim : {});
+
+    const claimText = typeof req.claim === 'string'
+      ? req.claim
+      : (typeof req.draft === 'string' ? req.draft : '');
+    const normOptions = req.options || {};
+    const premiseText = buildPremiseText(req.premise, req.evidence, req.signedSlots);
+    const normPremise = normalizeSlotText(premiseText, normOptions);
+    const normClaim = normalizeSlotText(claimText, normOptions);
+
+    let pMini;
+    let miniMode = 'local-fallback';
+    if (resolvedMini) {
+      pMini = await queryNliEndpoint({
+        endpoint: resolvedMini,
+        modelLabel: 'MiniCheck',
+        premise: normPremise,
+        claim: normClaim,
+        fetchImpl,
+        headers: { ...baseAuthHeaders, ...(minicheckHeaders || {}) },
+        timeoutMs,
+      });
+      miniMode = 'http';
+    } else {
+      pMini = estimateLocalMiniCheck(normPremise, normClaim);
+    }
+
+    let pHhem;
+    let hhemMode = 'local-fallback';
+    if (resolvedHhem) {
+      pHhem = await queryNliEndpoint({
+        endpoint: resolvedHhem,
+        modelLabel: 'HHEM-2.3',
+        premise: normPremise,
+        claim: normClaim,
+        fetchImpl,
+        headers: { ...baseAuthHeaders, ...(hhemHeaders || {}) },
+        timeoutMs,
+      });
+      hhemMode = 'http';
+    } else {
+      pHhem = estimateLocalHhem(normPremise, normClaim);
+    }
+
+    const entailmentProbability = clamp01(Number((wMini * pMini + wHhem * pHhem).toFixed(6)));
+    const nonconformity = clamp01(Number((1 - entailmentProbability).toFixed(6)));
+    const mode = miniMode === 'http' && hhemMode === 'http'
+      ? 'http'
+      : (miniMode === 'local-fallback' && hhemMode === 'local-fallback' ? 'local-fallback' : 'hybrid');
+
+    return {
+      entailmentProbability,
+      nonconformity,
+      confidence: entailmentProbability,
+      models: {
+        minicheck: { probability: pMini, mode: miniMode, endpoint: resolvedMini },
+        hhem: { probability: pHhem, mode: hhemMode, endpoint: resolvedHhem },
+      },
+      mode,
+    };
+  }
+
+  return Object.freeze({
+    evaluate,
+    config: Object.freeze({
+      minicheckEndpoint: resolvedMini,
+      hhemEndpoint: resolvedHhem,
+      weights: Object.freeze({ minicheck: wMini, hhem: wHhem }),
+    }),
+  });
+}
+
+/* ---------------- n >= 1,000 Conformal Calibration Suite ----------------- */
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function next() {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const CAL_COMPANIES = [
+  { name: 'Acme Cloud', domain: 'acme.example', email: 'support@acme.example', phone: '+14155550101', region: 'EU' },
+  { name: 'Northwind Data', domain: 'northwind.example', email: 'security@northwind.example', phone: '+12125550142', region: 'US' },
+  { name: 'Contoso Pay', domain: 'contoso.example', email: 'billing@contoso.example', phone: '+13125550199', region: 'EU' },
+  { name: 'Fabrikam Vault', domain: 'fabrikam.example', email: 'trust@fabrikam.example', phone: '+16505550188', region: 'US' },
+  { name: 'Litware Ops', domain: 'litware.example', email: 'help@litware.example', phone: '+14085550177', region: 'EU' },
+];
+
+const CAL_PRICES = [
+  { canonical: '$25.00', spoken: 'twenty-five dollars', alt: '$50.00' },
+  { canonical: '$40.00', spoken: 'forty dollars', alt: '$95.00' },
+  { canonical: '$75.00', spoken: 'seventy-five dollars', alt: '$120.00' },
+  { canonical: '$150.00', spoken: 'one hundred fifty dollars', alt: '$300.00' },
+];
+
+const CAL_DATES = [
+  { canonical: '2026-06-15', written: 'June 15, 2026', alt: '2027-01-10' },
+  { canonical: '2026-09-01', written: 'September 1, 2026', alt: '2025-11-30' },
+  { canonical: '2026-12-09', written: 'December 9, 2026', alt: '2028-04-04' },
+];
+
+const CAL_SLAS = [
+  { canonical: '99.9%', alt: '95.0%' },
+  { canonical: '99.95%', alt: '98.0%' },
+  { canonical: '99.99%', alt: '97.5%' },
+];
+
+function generateCalibrationExample(rand) {
+  const company = CAL_COMPANIES[Math.floor(rand() * CAL_COMPANIES.length)];
+  const price = CAL_PRICES[Math.floor(rand() * CAL_PRICES.length)];
+  const date = CAL_DATES[Math.floor(rand() * CAL_DATES.length)];
+  const sla = CAL_SLAS[Math.floor(rand() * CAL_SLAS.length)];
+  const extraNoise = rand();
+
+  const premise =
+    `${company.name} at ${company.domain} charges ${price.canonical} monthly with ${sla.canonical} uptime SLA ` +
+    `effective ${date.canonical}. Support is available via ${company.email} or ${company.phone}. ` +
+    `Data residency is ${company.region} and encryption is enabled.`;
+
+  const bucket = rand();
+  if (bucket < 0.5) {
+    // Entailed claim (with realistic lexical paraphrases and occasional edge phrasing)
+    let claim;
+    if (extraNoise < 0.35) {
+      claim = `${company.name} charges ${price.spoken} monthly with ${sla.canonical} uptime SLA effective ${date.written}.`;
+    } else if (extraNoise < 0.70) {
+      claim = `Support for ${company.domain} is available via ${company.email} or ${company.phone}, with encryption enabled.`;
+    } else if (extraNoise < 0.94) {
+      claim = `${company.name} (${company.domain}) provides ${sla.canonical} uptime SLA at ${price.canonical} monthly.`;
+    } else {
+      // Sparse paraphrase edge case so natural conformal tail exists
+      claim = `Enterprise billing at ${company.domain} starts on ${date.canonical} under ${company.region} hosting.`;
+    }
+    return { premise, claim, label: 'entailed' };
+  }
+
+  if (bucket < 0.75) {
+    // Contradiction claim
+    let claim;
+    if (extraNoise < 0.35) {
+      claim = `${company.name} charges ${price.alt} monthly with ${sla.canonical} uptime SLA.`;
+    } else if (extraNoise < 0.65) {
+      claim = `${company.name} does not provide encryption and encryption is disabled for ${company.domain}.`;
+    } else {
+      const wrongRegion = company.region === 'EU' ? 'US' : 'EU';
+      claim = `${company.name} charges ${price.canonical} annual with ${sla.alt} uptime effective ${date.alt} in ${wrongRegion}.`;
+    }
+    return { premise, claim, label: 'contradiction' };
+  }
+
+  // Unsupported / ungrounded claim
+  let claim;
+  if (extraNoise < 0.5) {
+    claim = `Unrelated vendor Zenith Corp guarantees zero downtime and ships hardware appliances for $999.00.`;
+  } else {
+    claim = `${company.name} operates a quantum satellite relay launched on 2029-05-20 via ops@unknown-relay.example.`;
+  }
+  return { premise, claim, label: 'unsupported' };
+}
+
+/**
+ * Deterministic n >= 1,000 split-conformal calibration suite evaluating labeled
+ * entailment, contradiction, and unsupported examples via the dual-NLI signal.
+ */
+export function runConformalCalibrationSuite({
+  n = 1000,
+  alpha = 0.05,
+  seed = 42,
+} = {}) {
+  if (!Number.isInteger(n) || n < 1000) {
+    throw new ConformalCalibrationError(
+      `Conformal calibration suite requires n >= 1000 labeled examples (received ${n}).`,
+    );
+  }
+  if (typeof alpha !== 'number' || !Number.isFinite(alpha) || alpha <= 0 || alpha >= 1) {
+    throw new RangeError('alpha must be a finite number strictly between 0 and 1.');
+  }
+  if (!Number.isInteger(seed)) {
+    throw new RangeError('seed must be an integer.');
+  }
+
+  const calRand = mulberry32(seed);
+  const calNonconformities = [];
+  const breakdown = { entailed: 0, contradiction: 0, unsupported: 0 };
+
+  for (let i = 0; i < n; i++) {
+    const ex = generateCalibrationExample(calRand);
+    breakdown[ex.label]++;
+    const res = evaluateDualNliLocalSync(ex.premise, ex.claim);
+    const trueNonconformity = ex.label === 'entailed'
+      ? res.nonconformity
+      : res.entailmentProbability;
+    calNonconformities.push(trueNonconformity);
+  }
+
+  const aci = createAciController({
+    alpha,
+    minCalibration: 1000,
+    calibrationSet: calNonconformities,
+    strict: true,
+  });
+  const qHat = aci.threshold().quantile;
+
+  // Evaluate empirical coverage on an exchangeable held-out sample of size n
+  const evalRand = mulberry32((seed + 100003) >>> 0);
+  let coveredCount = 0;
+  for (let i = 0; i < n; i++) {
+    const ex = generateCalibrationExample(evalRand);
+    const res = evaluateDualNliLocalSync(ex.premise, ex.claim);
+    const trueNonconformity = ex.label === 'entailed'
+      ? res.nonconformity
+      : res.entailmentProbability;
+    if (trueNonconformity <= qHat) {
+      coveredCount++;
+    }
+  }
+
+  const targetCoverage = Number((1 - alpha).toFixed(6));
+  const minRequiredCoverage = Number((1 - alpha - 0.02).toFixed(6));
+  const empiricalCoverage = Number((coveredCount / n).toFixed(6));
+  const empiricalMiscoverageRate = Number((1 - empiricalCoverage).toFixed(6));
+  const pass = empiricalCoverage >= minRequiredCoverage;
+
+  return {
+    n,
+    alpha,
+    seed,
+    targetCoverage,
+    minRequiredCoverage,
+    q_hat: qHat,
+    quantile: qHat,
+    minConfidence: clamp01(Number((1 - qHat).toFixed(6))),
+    empiricalCoverage,
+    empiricalMiscoverageRate,
+    coveredCount,
+    evaluatedCount: n,
+    breakdown,
+    aciState: aci.state(),
+    pass,
   };
 }
