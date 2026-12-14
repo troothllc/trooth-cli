@@ -74,6 +74,7 @@
       "types": "./types/evidence.d.ts",
       "default": "./bin/lib/evidence.mjs"
     },
+    "./trigger-benchmark": "./bin/lib/trigger-benchmark.mjs",
     "./schemas/*": "./schemas/*",
     "./package.json": "./package.json"
   },

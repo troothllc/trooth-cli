@@ -6,11 +6,14 @@
 // Wilson 95% confidence intervals, McNemar mid-p values, Holm-Bonferroni
 // adjusted p-values, and Fleiss' kappa (kappa >= 0.85 gate).
 
-import { createHash } from 'node:crypto';
+import { createHash, createPublicKey, createPrivateKey, verify, sign } from 'node:crypto';
 import { canonicalizeRecord } from './jcs.mjs';
 
 const Z_95 = 1.959963984540054;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const ED25519_PUB_HEX_RE = /^[0-9a-f]{64}$/i;
+const ED25519_SIG_HEX_RE = /^[0-9a-f]{128}$/i;
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const KAPPA_GATE = 0.85;
 const MIN_EXTERNAL_WITNESSES = 2;
 const STAT_TOLERANCE = 1e-4;
@@ -243,36 +246,177 @@ function checkPreregistration(bundle) {
   };
 }
 
-function checkWitnesses(bundle) {
+function parseEd25519PublicKey(publicKey) {
+  if (!publicKey) return null;
+  if (typeof publicKey === 'object' && publicKey.asymmetricKeyType === 'ed25519') {
+    return publicKey;
+  }
+  if (typeof publicKey !== 'string') return null;
+  const trimmed = publicKey.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.includes('BEGIN PUBLIC KEY')) {
+    const keyObj = createPublicKey(trimmed);
+    return keyObj.asymmetricKeyType === 'ed25519' ? keyObj : null;
+  }
+  if (ED25519_PUB_HEX_RE.test(trimmed)) {
+    const raw = Buffer.from(trimmed, 'hex');
+    const der = Buffer.concat([ED25519_SPKI_PREFIX, raw]);
+    return createPublicKey({ key: der, format: 'der', type: 'spki' });
+  }
+  const b64 = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+  const raw = Buffer.from(b64, 'base64');
+  if (raw.length === 32) {
+    const der = Buffer.concat([ED25519_SPKI_PREFIX, raw]);
+    return createPublicKey({ key: der, format: 'der', type: 'spki' });
+  }
+  return null;
+}
+
+function parseEd25519Signature(signature) {
+  if (Buffer.isBuffer(signature)) {
+    return signature.length === 64 ? signature : null;
+  }
+  if (typeof signature !== 'string') return null;
+  const trimmed = signature.trim();
+  if (!trimmed) return null;
+  if (ED25519_SIG_HEX_RE.test(trimmed)) {
+    return Buffer.from(trimmed, 'hex');
+  }
+  const b64 = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+  const buf = Buffer.from(b64, 'base64');
+  return buf.length === 64 ? buf : null;
+}
+
+/**
+ * Cryptographically check an Ed25519 signature over a message.
+ * Supports 64-char hex raw 32-byte public keys, base64 raw 32-byte public keys,
+ * or PEM public keys, and 128-char hex or base64 64-byte signatures.
+ */
+export function verifyEd25519Signature(message, signature, publicKey) {
+  try {
+    if (message === undefined || message === null) return false;
+    const msgBuf = Buffer.isBuffer(message)
+      ? message
+      : Buffer.from(typeof message === 'string' ? message : canonicalizeRecord(message), 'utf8');
+    const sigBuf = parseEd25519Signature(signature);
+    if (!sigBuf) return false;
+    const keyObj = parseEd25519PublicKey(publicKey);
+    if (!keyObj) return false;
+    return verify(null, msgBuf, keyObj, sigBuf);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Create a genuine Ed25519 external witness cosignature object suitable for
+ * proof bundles audited with strict cryptographic checking.
+ */
+export function signWitnessCosignature({ witnessId, payload, privateKeyPem, publicKeyHex, issuedAt } = {}) {
+  const id = String(witnessId || '').trim();
+  if (!id) {
+    throw new TypeError('signWitnessCosignature requires a non-empty witnessId.');
+  }
+  if (payload === undefined || payload === null) {
+    throw new TypeError('signWitnessCosignature requires a payload.');
+  }
+  if (!privateKeyPem) {
+    throw new TypeError('signWitnessCosignature requires privateKeyPem.');
+  }
+  const privKey = typeof privateKeyPem === 'object' ? privateKeyPem : createPrivateKey(privateKeyPem);
+  const signedPayload = Buffer.isBuffer(payload)
+    ? payload.toString('utf8')
+    : (typeof payload === 'string' ? payload : canonicalizeRecord(payload));
+  const msgBuf = Buffer.isBuffer(payload) ? payload : Buffer.from(signedPayload, 'utf8');
+  const sigHex = sign(null, msgBuf, privKey).toString('hex');
+
+  let pubHex = typeof publicKeyHex === 'string' ? publicKeyHex.trim().toLowerCase() : '';
+  if (!pubHex) {
+    const spkiDer = createPublicKey(privKey).export({ type: 'spki', format: 'der' });
+    pubHex = spkiDer.subarray(spkiDer.length - 32).toString('hex');
+  }
+
+  return {
+    witnessId: id,
+    external: true,
+    signedPayload,
+    publicKeyHex: pubHex,
+    signature: sigHex,
+    issuedAt: issuedAt || new Date().toISOString(),
+  };
+}
+
+function checkWitnesses(bundle, { strictCrypto = false } = {}) {
   const raw = bundle.witnesses ?? bundle.cosignatures;
   if (!Array.isArray(raw)) {
     return {
       ok: false,
       count: 0,
       required: MIN_EXTERNAL_WITNESSES,
+      strictCrypto: Boolean(strictCrypto),
+      cryptographicallyCheckedCount: 0,
+      invalidSignatures: [],
       distinctWitnesses: [],
       detail: 'Missing witnesses array.',
     };
   }
+  const defaultPayload = bundle.preregistration?.hash ?? bundle.preRegistration?.hash ?? null;
   const seen = new Set();
+  const cryptoChecked = new Set();
+  const invalidSignatures = [];
+
   for (const w of raw) {
     if (!w || typeof w !== 'object') continue;
     if (w.external === false || w.internal === true) continue;
     const id = String(w.witnessId || w.id || w.origin || w.keyId || '').trim();
     const sig = typeof w.signature === 'string' ? w.signature.trim() : '';
     if (!id || !sig) continue;
+
+    const pubKey = w.publicKeyHex || w.publicKeyB64 || w.publicKeyPem || null;
+    if (pubKey) {
+      const msg = w.signedPayload ?? w.checkpoint ?? defaultPayload;
+      const valid = Boolean(msg) && verifyEd25519Signature(msg, sig, pubKey);
+      if (!valid) {
+        invalidSignatures.push({
+          witnessId: id,
+          reason: msg ? 'INVALID_ED25519_SIGNATURE' : 'MISSING_SIGNED_PAYLOAD',
+        });
+        continue;
+      }
+      cryptoChecked.add(id);
+    }
     seen.add(id);
   }
+
   const distinctWitnesses = [...seen];
-  const ok = distinctWitnesses.length >= MIN_EXTERNAL_WITNESSES;
+  const cryptographicallyCheckedCount = cryptoChecked.size;
+  const hasEnoughWitnesses = distinctWitnesses.length >= MIN_EXTERNAL_WITNESSES;
+  const meetsStrictCrypto = !strictCrypto || cryptographicallyCheckedCount >= MIN_EXTERNAL_WITNESSES;
+  const ok = invalidSignatures.length === 0 && hasEnoughWitnesses && meetsStrictCrypto;
+
+  let detail;
+  if (invalidSignatures.length > 0) {
+    detail = `${invalidSignatures.length} witness Ed25519 signature(s) failed cryptographic check.`;
+  } else if (!hasEnoughWitnesses) {
+    detail = `Expected at least ${MIN_EXTERNAL_WITNESSES} distinct external witness cosignatures, found ${distinctWitnesses.length}.`;
+  } else if (!meetsStrictCrypto) {
+    detail = `Strict cryptographic mode requires at least ${MIN_EXTERNAL_WITNESSES} Ed25519-checked external witnesses, found ${cryptographicallyCheckedCount}.`;
+  } else if (cryptographicallyCheckedCount > 0) {
+    detail = `${distinctWitnesses.length} distinct external witness cosignatures present (${cryptographicallyCheckedCount} Ed25519-checked).`;
+  } else {
+    detail = `${distinctWitnesses.length} distinct external witness cosignatures present.`;
+  }
+
   return {
     ok,
     count: distinctWitnesses.length,
     required: MIN_EXTERNAL_WITNESSES,
+    strictCrypto: Boolean(strictCrypto),
+    cryptographicallyCheckedCount,
+    invalidSignatures,
     distinctWitnesses,
-    detail: ok
-      ? `${distinctWitnesses.length} distinct external witness cosignatures present.`
-      : `Expected at least ${MIN_EXTERNAL_WITNESSES} distinct external witness cosignatures, found ${distinctWitnesses.length}.`,
+    detail,
   };
 }
 
@@ -310,15 +454,16 @@ function checkZeroDroppedRuns(bundle) {
  * Offline audit of a TROOTH-RFC-003 proof bundle.
  *
  * @param {object} bundle
+ * @param {{ strictCrypto?: boolean }} [options]
  * @returns {{ ok: boolean, checks: object, stats: object }}
  */
-export function auditProofBundle(bundle) {
+export function auditProofBundle(bundle, options = {}) {
   if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)) {
     throw new TypeError('auditProofBundle requires a JSON object bundle.');
   }
 
   const preregistration = checkPreregistration(bundle);
-  const witnesses = checkWitnesses(bundle);
+  const witnesses = checkWitnesses(bundle, options);
   const zeroDroppedRuns = checkZeroDroppedRuns(bundle);
   const mismatches = [];
 

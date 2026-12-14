@@ -486,3 +486,229 @@ export function runProofHarness(config) {
     layers,
   };
 }
+
+async function readResponsePayload(res) {
+  if (!res) return { json: null, text: '' };
+  if (typeof res.text === 'function') {
+    const text = await res.text();
+    try {
+      return { json: JSON.parse(text), text };
+    } catch {
+      return { json: null, text };
+    }
+  }
+  if (typeof res.json === 'function') {
+    try {
+      const json = await res.json();
+      return { json, text: JSON.stringify(json) };
+    } catch {
+      return { json: null, text: '' };
+    }
+  }
+  return { json: null, text: '' };
+}
+
+function getHeader(res, name) {
+  if (!res || !res.headers) return null;
+  if (typeof res.headers.get === 'function') {
+    return res.headers.get(name);
+  }
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(res.headers)) {
+    if (k.toLowerCase() === lower) return String(v);
+  }
+  return null;
+}
+
+/**
+ * Live Production Mode A + Mode B Probe Runner (RFC-003 Step 26.1).
+ * Probes the 4 production surfaces and returns a canonical SHA-256 readiness receipt.
+ */
+export async function probeLiveProductionSurfaces({
+  apiOrigin = 'https://api.trooth.co',
+  mcpOrigin = 'https://mcp.trooth.co',
+  domain = 'trooth.co',
+  atomicTopic = 'refunds',
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  if (typeof fetchImpl !== 'function') {
+    throw new TypeError('probeLiveProductionSurfaces requires a fetchImpl function.');
+  }
+
+  const cleanApi = String(apiOrigin).replace(/\/+$/, '');
+  const cleanMcp = String(mcpOrigin).replace(/\/+$/, '');
+  const safeDomain = encodeURIComponent(String(domain));
+  const safeTopic = encodeURIComponent(String(atomicTopic));
+
+  const atomicUrl = `${cleanApi}/public/semanto/v3/atomic/${safeDomain}/${safeTopic}`;
+  const citationsUrl = `${cleanApi}/public/semanto/v3/citations/${safeDomain}`;
+  const feedUrl = `${cleanApi}/.well-known/trooth-feed.json`;
+  const manifestUrl = `${cleanMcp}/v3/manifest.json`;
+
+  // 1) Mode A atomic answer-page
+  let atomicAnswerPage;
+  try {
+    const res = await fetchImpl(atomicUrl, { headers: { Accept: 'application/json, text/plain' } });
+    const { json, text } = await readResponsePayload(res);
+    const headerFlag = getHeader(res, 'trooth-semanto-atomic');
+    const atomicFlag =
+      headerFlag === '1' ||
+      json?.['trooth-semanto-atomic'] === 1 ||
+      json?.['trooth-semanto-atomic'] === '1' ||
+      /trooth-semanto-atomic\s*:\s*1/i.test(text);
+    const rawTokens = json?.token_count ?? json?.tokenCount ?? (getHeader(res, 'x-trooth-token-count') !== null ? Number(getHeader(res, 'x-trooth-token-count')) : null);
+    const tokenCount = typeof rawTokens === 'number' && Number.isFinite(rawTokens) ? rawTokens : null;
+    const tokenCountOk = tokenCount !== null && tokenCount <= 350;
+    const ok = res.status === 200 && atomicFlag && tokenCountOk;
+    atomicAnswerPage = {
+      mode: 'A',
+      surface: 'atomic_answer_page',
+      url: atomicUrl,
+      status: res.status,
+      atomicHeaderPresent: atomicFlag,
+      token_count: tokenCount,
+      maxTokens: 350,
+      ok,
+    };
+  } catch (err) {
+    atomicAnswerPage = {
+      mode: 'A',
+      surface: 'atomic_answer_page',
+      url: atomicUrl,
+      status: null,
+      atomicHeaderPresent: false,
+      token_count: null,
+      maxTokens: 350,
+      ok: false,
+      error: err?.message || String(err),
+    };
+  }
+
+  // 2) Mode A durable citation registry
+  let citationRegistry;
+  try {
+    const res = await fetchImpl(citationsUrl, { headers: { Accept: 'application/json' } });
+    const { json } = await readResponsePayload(res);
+    const count = typeof json?.count === 'number'
+      ? json.count
+      : (Array.isArray(json?.citations) ? json.citations.length : 0);
+    const ok = res.status === 200 && count > 0;
+    citationRegistry = {
+      mode: 'A',
+      surface: 'citation_registry',
+      url: citationsUrl,
+      status: res.status,
+      count,
+      ok,
+    };
+  } catch (err) {
+    citationRegistry = {
+      mode: 'A',
+      surface: 'citation_registry',
+      url: citationsUrl,
+      status: null,
+      count: 0,
+      ok: false,
+      error: err?.message || String(err),
+    };
+  }
+
+  // 3) Mode A .well-known feed
+  let wellKnownFeed;
+  try {
+    const res = await fetchImpl(feedUrl, { headers: { Accept: 'application/json' } });
+    const { json } = await readResponsePayload(res);
+    const claimCount = typeof json?.claim_count === 'number'
+      ? json.claim_count
+      : (Array.isArray(json?.claims) ? json.claims.length : 0);
+    const ok = res.status === 200 && Number.isFinite(claimCount);
+    wellKnownFeed = {
+      mode: 'A',
+      surface: 'well_known_feed',
+      url: feedUrl,
+      status: res.status,
+      claim_count: claimCount,
+      ok,
+    };
+  } catch (err) {
+    wellKnownFeed = {
+      mode: 'A',
+      surface: 'well_known_feed',
+      url: feedUrl,
+      status: null,
+      claim_count: 0,
+      ok: false,
+      error: err?.message || String(err),
+    };
+  }
+
+  // 4) Mode B MCP v3 manifest & check_claim
+  let mcpManifest;
+  try {
+    const res = await fetchImpl(manifestUrl, { headers: { Accept: 'application/json' } });
+    const { json } = await readResponsePayload(res);
+    const sigValue =
+      (typeof json?.signature === 'string' && json.signature.trim()) ||
+      (typeof json?.signature?.value === 'string' && json.signature.value.trim()) ||
+      (typeof json?.ed25519_signature === 'string' && json.ed25519_signature.trim()) ||
+      (typeof json?.signatures?.ed25519 === 'string' && json.signatures.ed25519.trim()) ||
+      (getHeader(res, 'x-trooth-signature') || '').trim();
+    const signaturePresent = Boolean(sigValue);
+    const tools = Array.isArray(json?.tools) ? json.tools : [];
+    const hasCheckClaim = tools.some((t) => t && t.name === 'check_claim');
+    const ok = res.status === 200 && signaturePresent;
+    mcpManifest = {
+      mode: 'B',
+      surface: 'mcp_v3_manifest',
+      url: manifestUrl,
+      status: res.status,
+      signaturePresent,
+      hasCheckClaim,
+      toolCount: tools.length,
+      ok,
+    };
+  } catch (err) {
+    mcpManifest = {
+      mode: 'B',
+      surface: 'mcp_v3_manifest',
+      url: manifestUrl,
+      status: null,
+      signaturePresent: false,
+      hasCheckClaim: false,
+      toolCount: 0,
+      ok: false,
+      error: err?.message || String(err),
+    };
+  }
+
+  const surfaces = {
+    atomicAnswerPage,
+    citationRegistry,
+    wellKnownFeed,
+    mcpManifest,
+  };
+
+  const ok =
+    atomicAnswerPage.ok &&
+    citationRegistry.ok &&
+    wellKnownFeed.ok &&
+    mcpManifest.ok;
+
+  const checkedAt = new Date().toISOString();
+  const receiptBody = {
+    schema: 'trooth.rfc003-live-readiness.v1',
+    ok,
+    domain,
+    atomicTopic,
+    apiOrigin: cleanApi,
+    mcpOrigin: cleanMcp,
+    checkedAt,
+    surfaces,
+  };
+  const receiptSha256 = sha256Canonical(receiptBody);
+
+  return {
+    ...receiptBody,
+    receiptSha256,
+  };
+}
