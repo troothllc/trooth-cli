@@ -556,7 +556,12 @@ export async function probeLiveProductionSurfaces({
       json?.['trooth-semanto-atomic'] === 1 ||
       json?.['trooth-semanto-atomic'] === '1' ||
       /trooth-semanto-atomic\s*:\s*1/i.test(text);
-    const rawTokens = json?.token_count ?? json?.tokenCount ?? (getHeader(res, 'x-trooth-token-count') !== null ? Number(getHeader(res, 'x-trooth-token-count')) : null);
+    const rawTokens =
+      json?.page?.token_count ??
+      json?.page?.tokenCount ??
+      json?.token_count ??
+      json?.tokenCount ??
+      (getHeader(res, 'x-trooth-token-count') !== null ? Number(getHeader(res, 'x-trooth-token-count')) : null);
     const tokenCount = typeof rawTokens === 'number' && Number.isFinite(rawTokens) ? rawTokens : null;
     const tokenCountOk = tokenCount !== null && tokenCount <= 350;
     const ok = res.status === 200 && atomicFlag && tokenCountOk;
@@ -651,6 +656,8 @@ export async function probeLiveProductionSurfaces({
       (typeof json?.signature === 'string' && json.signature.trim()) ||
       (typeof json?.signature?.value === 'string' && json.signature.value.trim()) ||
       (typeof json?.ed25519_signature === 'string' && json.ed25519_signature.trim()) ||
+      (typeof json?.ed25519_signature?.signature === 'string' && json.ed25519_signature.signature.trim()) ||
+      (typeof json?.ed25519_signature?.value === 'string' && json.ed25519_signature.value.trim()) ||
       (typeof json?.signatures?.ed25519 === 'string' && json.signatures.ed25519.trim()) ||
       (getHeader(res, 'x-trooth-signature') || '').trim();
     const signaturePresent = Boolean(sigValue);
