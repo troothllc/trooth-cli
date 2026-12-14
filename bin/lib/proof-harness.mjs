@@ -719,3 +719,459 @@ export async function probeLiveProductionSurfaces({
     receiptSha256,
   };
 }
+
+export const THREE_BUCKET_OUTCOMES = Object.freeze([
+  'exact',
+  'confident_hallucination',
+  'honest_abstention',
+]);
+
+export const AUTONOMOUS_ARM_TYPES = Object.freeze([
+  'autonomous_open_web_zero_injection',
+  'direct_mcp_v3',
+  'non_customer_public_baseline',
+]);
+
+const THREE_BUCKET_SET = new Set(THREE_BUCKET_OUTCOMES);
+
+/**
+ * Summarize outcomes across three disjoint buckets:
+ *   - 'exact'
+ *   - 'confident_hallucination'
+ *   - 'honest_abstention'
+ *
+ * Computes separate exact counts, rates, and Wilson 95% confidence intervals
+ * for each bucket so abstentions are never merged with wrong answers.
+ *
+ * @param {Array<{ id?: string, outcome: string }>} records
+ */
+export function summarizeThreeBucketOutcomes(records) {
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new RangeError('records must be a non-empty array.');
+  }
+
+  const seenIds = new Set();
+  const counts = {
+    exact: 0,
+    confident_hallucination: 0,
+    honest_abstention: 0,
+  };
+
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    if (!rec || typeof rec !== 'object') {
+      throw new TypeError(`Record at index ${i} must be an object.`);
+    }
+    const id = rec.id !== undefined && rec.id !== null ? String(rec.id) : `item_${i}`;
+    if (seenIds.has(id)) {
+      throw new RangeError(`Duplicate record id "${id}".`);
+    }
+    seenIds.add(id);
+
+    const outcome = String(rec.outcome ?? '').trim();
+    if (!THREE_BUCKET_SET.has(outcome)) {
+      throw new RangeError(`Unsupported outcome "${outcome}" at index ${i}.`);
+    }
+    counts[outcome] += 1;
+  }
+
+  const total = records.length;
+  const exactWilson = wilsonInterval95(counts.exact, total);
+  const wrongWilson = wilsonInterval95(counts.confident_hallucination, total);
+  const abstentionWilson = wilsonInterval95(counts.honest_abstention, total);
+
+  return {
+    total,
+    counts: {
+      exact: counts.exact,
+      confident_hallucination: counts.confident_hallucination,
+      honest_abstention: counts.honest_abstention,
+    },
+    rates: {
+      exact: exactWilson.proportion,
+      confident_hallucination: wrongWilson.proportion,
+      honest_abstention: abstentionWilson.proportion,
+    },
+    wilson: {
+      exact: exactWilson,
+      confident_hallucination: wrongWilson,
+      honest_abstention: abstentionWilson,
+    },
+    buckets: {
+      exact: {
+        count: counts.exact,
+        rate: exactWilson.proportion,
+        wilson: exactWilson,
+      },
+      confident_hallucination: {
+        count: counts.confident_hallucination,
+        rate: wrongWilson.proportion,
+        wilson: wrongWilson,
+      },
+      honest_abstention: {
+        count: counts.honest_abstention,
+        rate: abstentionWilson.proportion,
+        wilson: abstentionWilson,
+      },
+    },
+  };
+}
+
+/**
+ * Build a blind N x K rating matrix from 3 independent judge families,
+ * stripping all model/arm metadata, computing Fleiss' kappa, and enforcing
+ * the kappa >= 0.85 gate.
+ *
+ * @param {Array<{ itemId?: string, id?: string, ratings: string[] }>} judgeRatings
+ * @param {string[]} [categories]
+ */
+export function buildBlindThreeFamilyKappaMatrix(
+  judgeRatings,
+  categories = ['exact', 'confident_hallucination', 'honest_abstention'],
+) {
+  if (!Array.isArray(judgeRatings) || judgeRatings.length === 0) {
+    throw new RangeError('judgeRatings must be a non-empty array.');
+  }
+  if (!Array.isArray(categories) || categories.length < 2) {
+    throw new RangeError('categories must contain at least 2 labels.');
+  }
+
+  const normalizedCategories = categories.map((c) => String(c).trim());
+  const catIndex = new Map();
+  for (let i = 0; i < normalizedCategories.length; i++) {
+    const label = normalizedCategories[i];
+    if (!label || catIndex.has(label)) {
+      throw new RangeError(`Invalid or duplicate category "${label}".`);
+    }
+    catIndex.set(label, i);
+  }
+
+  const blindItems = [];
+  const matrix = [];
+  let expectedRaters = null;
+
+  for (let i = 0; i < judgeRatings.length; i++) {
+    const entry = judgeRatings[i];
+    if (!entry || typeof entry !== 'object') {
+      throw new TypeError(`judgeRatings[${i}] must be an object.`);
+    }
+    const ratings = entry.ratings;
+    if (!Array.isArray(ratings) || ratings.length < 3) {
+      throw new RangeError(`judgeRatings[${i}].ratings must contain at least 3 independent family ratings.`);
+    }
+    if (expectedRaters === null) {
+      expectedRaters = ratings.length;
+    } else if (ratings.length !== expectedRaters) {
+      throw new RangeError(`judgeRatings[${i}].ratings length ${ratings.length} does not match ${expectedRaters}.`);
+    }
+
+    const row = new Array(normalizedCategories.length).fill(0);
+    const cleanedRatings = [];
+    for (const rawLabel of ratings) {
+      const label = String(rawLabel).trim();
+      const idx = catIndex.get(label);
+      if (idx === undefined) {
+        throw new RangeError(`Unknown rating label "${label}" at index ${i}.`);
+      }
+      row[idx] += 1;
+      cleanedRatings.push(label);
+    }
+
+    const itemId = String(entry.itemId ?? entry.id ?? `item_${i}`);
+    // Strip all model, provider, arm, or prompt metadata from blind items
+    blindItems.push({ itemId, ratings: cleanedRatings });
+    matrix.push(row);
+  }
+
+  const fleiss = fleissKappa(matrix);
+  const threshold = KAPPA_THRESHOLD;
+  const passed = fleiss.kappa >= threshold;
+  const failureReasons = passed
+    ? []
+    : [`KAPPA_BELOW_THRESHOLD (${fleiss.kappa.toFixed(4)} < ${threshold})`];
+
+  return {
+    categories: normalizedCategories,
+    items: blindItems,
+    matrix,
+    fleiss,
+    kappa: fleiss.kappa,
+    reportedKappa: fleiss.kappa,
+    threshold,
+    passed,
+    failureReasons,
+  };
+}
+
+function normalizePairedOutcomesInput(pairedOutcomes) {
+  if (!pairedOutcomes) {
+    return {
+      threeBucket: null,
+      pairedAgent: null,
+      wilson: [],
+      mcnemar: [],
+      inferredCount: 0,
+    };
+  }
+
+  // Shape A: { treatment: [{ id, outcome }], control: [{ id, outcome }] }
+  if (
+    typeof pairedOutcomes === 'object' &&
+    !Array.isArray(pairedOutcomes) &&
+    Array.isArray(pairedOutcomes.treatment) &&
+    Array.isArray(pairedOutcomes.control)
+  ) {
+    if (pairedOutcomes.treatment.length !== pairedOutcomes.control.length) {
+      throw new RangeError('pairedOutcomes.treatment and pairedOutcomes.control must have equal length.');
+    }
+    const treatmentSummary = summarizeThreeBucketOutcomes(pairedOutcomes.treatment);
+    const controlSummary = summarizeThreeBucketOutcomes(pairedOutcomes.control);
+
+    const pairs = pairedOutcomes.treatment.map((t, idx) => ({
+      treatment: t.outcome === 'exact' ? 1 : 0,
+      control: pairedOutcomes.control[idx].outcome === 'exact' ? 1 : 0,
+    }));
+    const pairedAgent = evaluatePairedAgentLayer({
+      name: 'autonomous_paired_exact',
+      pairs,
+    });
+
+    const wilson = [
+      ...THREE_BUCKET_OUTCOMES.map((bucket) => ({
+        name: `treatment_${bucket}`,
+        successes: treatmentSummary.wilson[bucket].successes,
+        trials: treatmentSummary.wilson[bucket].trials,
+        reportedLower: treatmentSummary.wilson[bucket].lower,
+        reportedUpper: treatmentSummary.wilson[bucket].upper,
+      })),
+      ...THREE_BUCKET_OUTCOMES.map((bucket) => ({
+        name: `control_${bucket}`,
+        successes: controlSummary.wilson[bucket].successes,
+        trials: controlSummary.wilson[bucket].trials,
+        reportedLower: controlSummary.wilson[bucket].lower,
+        reportedUpper: controlSummary.wilson[bucket].upper,
+      })),
+    ];
+
+    const mcnemar = [
+      {
+        name: pairedAgent.name,
+        b: pairedAgent.contingency.b,
+        c: pairedAgent.contingency.c,
+        reportedMidP: pairedAgent.mcnemar.midP,
+      },
+    ];
+
+    return {
+      threeBucket: {
+        treatment: treatmentSummary,
+        control: controlSummary,
+      },
+      pairedAgent,
+      wilson,
+      mcnemar,
+      inferredCount: pairedOutcomes.treatment.length,
+    };
+  }
+
+  // Shape B or C: Array
+  if (Array.isArray(pairedOutcomes) && pairedOutcomes.length > 0) {
+    const first = pairedOutcomes[0];
+    // Shape B1: Array<{ id, treatment, control }> with 3-bucket strings
+    if (
+      first &&
+      typeof first === 'object' &&
+      typeof (first.treatmentOutcome ?? first.treatment) === 'string' &&
+      typeof (first.controlOutcome ?? first.control) === 'string'
+    ) {
+      const treatmentRecords = pairedOutcomes.map((row, i) => ({
+        id: row.id ?? `item_${i}`,
+        outcome: row.treatmentOutcome ?? row.treatment,
+      }));
+      const controlRecords = pairedOutcomes.map((row, i) => ({
+        id: row.id ?? `item_${i}`,
+        outcome: row.controlOutcome ?? row.control,
+      }));
+      return normalizePairedOutcomesInput({
+        treatment: treatmentRecords,
+        control: controlRecords,
+      });
+    }
+
+    // Shape B2: Array<{ id, treatment: bool|0|1, control: bool|0|1 }>
+    if (
+      first &&
+      typeof first === 'object' &&
+      ('treatment' in first) &&
+      ('control' in first)
+    ) {
+      const pairedAgent = evaluatePairedAgentLayer({
+        name: 'autonomous_paired_exact',
+        pairs: pairedOutcomes,
+      });
+      const wilson = [
+        {
+          name: 'treatment_exact',
+          successes: pairedAgent.treatment.successes,
+          trials: pairedAgent.treatment.trials,
+          reportedLower: pairedAgent.treatment.lower,
+          reportedUpper: pairedAgent.treatment.upper,
+        },
+        {
+          name: 'control_exact',
+          successes: pairedAgent.control.successes,
+          trials: pairedAgent.control.trials,
+          reportedLower: pairedAgent.control.lower,
+          reportedUpper: pairedAgent.control.upper,
+        },
+      ];
+      const mcnemar = [
+        {
+          name: pairedAgent.name,
+          b: pairedAgent.contingency.b,
+          c: pairedAgent.contingency.c,
+          reportedMidP: pairedAgent.mcnemar.midP,
+        },
+      ];
+      return {
+        threeBucket: null,
+        pairedAgent,
+        wilson,
+        mcnemar,
+        inferredCount: pairedOutcomes.length,
+      };
+    }
+
+    // Shape C: Single-arm Array<{ id, outcome }>
+    if (first && typeof first === 'object' && 'outcome' in first) {
+      const summary = summarizeThreeBucketOutcomes(pairedOutcomes);
+      const wilson = THREE_BUCKET_OUTCOMES.map((bucket) => ({
+        name: `arm_${bucket}`,
+        successes: summary.wilson[bucket].successes,
+        trials: summary.wilson[bucket].trials,
+        reportedLower: summary.wilson[bucket].lower,
+        reportedUpper: summary.wilson[bucket].upper,
+      }));
+      return {
+        threeBucket: summary,
+        pairedAgent: null,
+        wilson,
+        mcnemar: [],
+        inferredCount: pairedOutcomes.length,
+      };
+    }
+  }
+
+  throw new TypeError('pairedOutcomes must be a non-empty array or { treatment, control } object.');
+}
+
+/**
+ * Build a zero-injection autonomous proof bundle compatible with
+ * auditProofBundle(bundle, { strictCrypto: true }).
+ */
+export function buildAutonomousProofBundle({
+  preregistrationDoc,
+  witnesses = [],
+  armType,
+  nonCustomerDisclaimer,
+  mechanismSeparation,
+  serverCrawlTelemetry = null,
+  pairedOutcomes,
+  judgeRatings,
+  expectedRuns,
+  observedRuns,
+} = {}) {
+  if (!AUTONOMOUS_ARM_TYPES.includes(armType)) {
+    throw new RangeError(
+      `armType must be one of: ${AUTONOMOUS_ARM_TYPES.join(', ')}.`,
+    );
+  }
+
+  const disclaimerText = typeof nonCustomerDisclaimer === 'string'
+    ? nonCustomerDisclaimer.trim()
+    : '';
+  if (armType === 'non_customer_public_baseline' && !disclaimerText) {
+    throw new RangeError(
+      'nonCustomerDisclaimer is required when armType is non_customer_public_baseline.',
+    );
+  }
+
+  if (!mechanismSeparation || typeof mechanismSeparation !== 'object' || Array.isArray(mechanismSeparation)) {
+    throw new RangeError(
+      'mechanismSeparation must explicitly separate accuracyMechanism and provenanceMechanism.',
+    );
+  }
+  const accuracyMechanism = typeof mechanismSeparation.accuracyMechanism === 'string'
+    ? mechanismSeparation.accuracyMechanism.trim()
+    : '';
+  const provenanceMechanism = typeof mechanismSeparation.provenanceMechanism === 'string'
+    ? mechanismSeparation.provenanceMechanism.trim()
+    : '';
+  if (!accuracyMechanism || !provenanceMechanism) {
+    throw new RangeError(
+      'mechanismSeparation requires non-empty accuracyMechanism and provenanceMechanism strings.',
+    );
+  }
+  if (accuracyMechanism.toLowerCase() === provenanceMechanism.toLowerCase()) {
+    throw new RangeError(
+      'accuracyMechanism and provenanceMechanism must be distinct.',
+    );
+  }
+
+  if (!preregistrationDoc || (typeof preregistrationDoc !== 'object' && typeof preregistrationDoc !== 'string')) {
+    throw new TypeError('preregistrationDoc is required.');
+  }
+  const preregHash = typeof preregistrationDoc === 'string'
+    ? createHash('sha256').update(preregistrationDoc, 'utf8').digest('hex')
+    : sha256Canonical(preregistrationDoc);
+
+  const normalizedOutcomes = normalizePairedOutcomesInput(pairedOutcomes);
+  const kappaResult = buildBlindThreeFamilyKappaMatrix(judgeRatings);
+
+  const resolvedExpectedRuns = Number.isInteger(expectedRuns)
+    ? expectedRuns
+    : (normalizedOutcomes.inferredCount || kappaResult.matrix.length);
+  const resolvedObservedRuns = Number.isInteger(observedRuns)
+    ? observedRuns
+    : resolvedExpectedRuns;
+
+  const pValues = normalizedOutcomes.mcnemar.map((m) => m.reportedMidP);
+  const reportedHolmBonferroni = holmBonferroni(pValues);
+
+  return {
+    schema: 'trooth.rfc003-autonomous-proof-bundle.v1',
+    armType,
+    nonCustomerDisclaimer: disclaimerText || null,
+    mechanismSeparation: {
+      accuracyMechanism,
+      provenanceMechanism,
+    },
+    serverCrawlTelemetry,
+    preregistration: {
+      hash: preregHash,
+      document: preregistrationDoc,
+    },
+    witnesses: Array.isArray(witnesses) ? witnesses : [],
+    runs: {
+      expectedRuns: resolvedExpectedRuns,
+      observedRuns: resolvedObservedRuns,
+    },
+    threeBucketOutcomes: normalizedOutcomes.threeBucket,
+    pairedAgent: normalizedOutcomes.pairedAgent,
+    wilson: normalizedOutcomes.wilson,
+    mcnemar: normalizedOutcomes.mcnemar,
+    pValues,
+    reportedHolmBonferroni,
+    fleiss: {
+      matrix: kappaResult.matrix,
+      reportedKappa: kappaResult.reportedKappa,
+      categories: kappaResult.categories,
+      threshold: kappaResult.threshold,
+      passed: kappaResult.passed,
+      failureReasons: kappaResult.failureReasons,
+    },
+    fleissRatings: kappaResult.matrix,
+    reportedKappa: kappaResult.reportedKappa,
+    passed: kappaResult.passed,
+  };
+}

@@ -75,6 +75,8 @@
       "default": "./bin/lib/evidence.mjs"
     },
     "./trigger-benchmark": "./bin/lib/trigger-benchmark.mjs",
+    "./proof-harness": "./bin/lib/proof-harness.mjs",
+    "./audit-proof": "./bin/lib/audit-proof.mjs",
     "./schemas/*": "./schemas/*",
     "./package.json": "./package.json"
   },

@@ -515,15 +515,18 @@ export function auditProofBundle(bundle, options = {}) {
   }
 
   // Recompute Fleiss' kappa and enforce kappa >= 0.85 gate
-  const ratings = bundle.fleissRatings ?? bundle.ratings ?? bundle.interRater?.matrix;
+  const ratings = bundle.fleissRatings ?? bundle.fleiss?.matrix ?? bundle.ratings ?? bundle.interRater?.matrix;
+  const reportedKappa = typeof bundle.reportedKappa === 'number'
+    ? bundle.reportedKappa
+    : (typeof bundle.fleiss?.reportedKappa === 'number' ? bundle.fleiss.reportedKappa : null);
   let fleissStats = null;
   let fleissCheck;
   if (Array.isArray(ratings) && ratings.length > 0) {
     try {
       fleissStats = fleissKappa(ratings);
       const passed = fleissStats.kappa >= KAPPA_GATE;
-      if (typeof bundle.reportedKappa === 'number' && Math.abs(bundle.reportedKappa - fleissStats.kappa) > STAT_TOLERANCE) {
-        mismatches.push({ stat: 'fleissKappa', reported: bundle.reportedKappa, recomputed: fleissStats.kappa });
+      if (typeof reportedKappa === 'number' && Math.abs(reportedKappa - fleissStats.kappa) > STAT_TOLERANCE) {
+        mismatches.push({ stat: 'fleissKappa', reported: reportedKappa, recomputed: fleissStats.kappa });
       }
       fleissCheck = {
         ok: passed,
