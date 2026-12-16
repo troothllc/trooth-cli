@@ -10,7 +10,9 @@ import { canonicalizeRecord } from './jcs.mjs';
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
-const STRUCTURED_CITE_RE = /\[(?:semanto-cite|cite)\s*:\s*([^\]]+)\]/gi;
+// R74 (CodeQL js/polynomial-redos): no \s* between the colon and the body, whose [^\]]+ already takes the spaces;
+// with both, "[cite:" and many spaces with no closing bracket took quadratic time. parseStructuredBody is unanchored.
+const STRUCTURED_CITE_RE = /\[(?:semanto-cite|cite)\s*:([^\]]+)\]/gi;
 const CASE_CITE_RE = /\b[A-Z][A-Za-z0-9&'.-]+\s+v\.\s+[A-Z][A-Za-z0-9&'.-]+(?:,\s*\d+\s+[A-Z][A-Za-z0-9.]+\s+\d+(?:\s*\(\d{4}\))?)?/g;
 const STATUTE_CITE_RE = /\b(?:\d+\s+(?:U\.S\.C\.|C\.F\.R\.|F\.\d[a-z]{1,2}|U\.S\.)\s*(?:§\s*)?[0-9A-Za-z.-]+(?:\([0-9A-Za-z]+\))*|GDPR\s+Art\.\s*\d+(?:\([0-9A-Za-z]+\))*)/g;
 const REPORT_CITE_RE = /\b(?:Form\s+(?:10-K|10-Q|8-K|20-F|S-1)(?:\s*\(\d{4}\))?(?:,\s*(?:Item|Section|Part|p\.)\s*[0-9A-Za-z.-]+)?|SOC\s*2\s+Type\s+(?:I|II)\s+Report(?:,\s*(?:Section|Clause|p\.)\s*[0-9A-Za-z.-]+)?|ISO\s*\d+(?::\d{4})?(?:,\s*(?:Clause|Section)\s*[0-9A-Za-z.-]+)|Annual\s+Report(?:\s+\d{4})?(?:,\s*(?:Section|Item|p\.)\s*[0-9A-Za-z.-]+))/gi;

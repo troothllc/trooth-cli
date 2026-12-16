@@ -535,8 +535,9 @@ export async function probeLiveProductionSurfaces({
     throw new TypeError('probeLiveProductionSurfaces requires a fetchImpl function.');
   }
 
-  const cleanApi = String(apiOrigin).replace(/\/+$/, '');
-  const cleanMcp = String(mcpOrigin).replace(/\/+$/, '');
+  // R74 (CodeQL js/polynomial-redos): trailing slashes trimmed without a regular expression.
+  const cleanApi = trimTrailingSlashes(String(apiOrigin));
+  const cleanMcp = trimTrailingSlashes(String(mcpOrigin));
   const safeDomain = encodeURIComponent(String(domain));
   const safeTopic = encodeURIComponent(String(atomicTopic));
 
@@ -1174,4 +1175,10 @@ export function buildAutonomousProofBundle({
     reportedKappa: kappaResult.reportedKappa,
     passed: kappaResult.passed,
   };
+}
+
+function trimTrailingSlashes(value) {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return value.slice(0, end);
 }
