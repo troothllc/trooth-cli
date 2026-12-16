@@ -12,7 +12,6 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
 // R74 (CodeQL js/polynomial-redos): no \s* between the colon and the body, whose [^\]]+ already takes the spaces;
 // with both, "[cite:" and many spaces with no closing bracket took quadratic time. parseStructuredBody is unanchored.
-const STRUCTURED_CITE_RE = /\[(?:semanto-cite|cite)\s*:([^\]]+)\]/gi;
 const CASE_CITE_RE = /\b[A-Z][A-Za-z0-9&'.-]+\s+v\.\s+[A-Z][A-Za-z0-9&'.-]+(?:,\s*\d+\s+[A-Z][A-Za-z0-9.]+\s+\d+(?:\s*\(\d{4}\))?)?/g;
 const STATUTE_CITE_RE = /\b(?:\d+\s+(?:U\.S\.C\.|C\.F\.R\.|F\.\d[a-z]{1,2}|U\.S\.)\s*(?:§\s*)?[0-9A-Za-z.-]+(?:\([0-9A-Za-z]+\))*|GDPR\s+Art\.\s*\d+(?:\([0-9A-Za-z]+\))*)/g;
 const REPORT_CITE_RE = /\b(?:Form\s+(?:10-K|10-Q|8-K|20-F|S-1)(?:\s*\(\d{4}\))?(?:,\s*(?:Item|Section|Part|p\.)\s*[0-9A-Za-z.-]+)?|SOC\s*2\s+Type\s+(?:I|II)\s+Report(?:,\s*(?:Section|Clause|p\.)\s*[0-9A-Za-z.-]+)?|ISO\s*\d+(?::\d{4})?(?:,\s*(?:Clause|Section)\s*[0-9A-Za-z.-]+)|Annual\s+Report(?:\s+\d{4})?(?:,\s*(?:Section|Item|p\.)\s*[0-9A-Za-z.-]+))/gi;
@@ -80,9 +79,11 @@ export function extractCitations(text) {
   const usedSpans = [];
 
   const collect = (re, kind, parser) => {
-    re.lastIndex = 0;
+    const matches = typeof re === 'function' ? re(text) : null;
+    if (!matches) re.lastIndex = 0;
     let m;
-    while ((m = re.exec(text)) !== null) {
+    let i = 0;
+    while ((m = matches ? matches[i++] ?? null : re.exec(text)) !== null) {
       const start = m.index;
       const end = start + m[0].length;
       if (spansOverlap(start, end, usedSpans)) continue;
@@ -100,7 +101,7 @@ export function extractCitations(text) {
     }
   };
 
-  collect(STRUCTURED_CITE_RE, 'structured', (m) => parseStructuredBody(m[1]));
+  collect(findStructuredCites, 'structured', (m) => parseStructuredBody(m[1]));
   collect(CASE_CITE_RE, 'case', null);
   collect(STATUTE_CITE_RE, 'statute', null);
   collect(REPORT_CITE_RE, 'report', null);
@@ -231,4 +232,36 @@ export function enforceCitationGuard(text, signedCitations = []) {
     blockedCitations,
     receiptSha256,
   };
+}
+
+/**
+ * Linear scan with the same matches as the old /\[(?:semanto-cite|cite)\s*:([^\]]+)\]/gi: "[cite:" or
+ * "[semanto-cite:" (any case, optional spaces before the colon), then one or
+ * more characters up to the next "]". No backtracking: when no "]" is left,
+ * the scan stops, so input with many unclosed openers stays linear.
+ *
+ * @param {string} text
+ * @returns {Array<RegExpExecArray>}
+ */
+function findStructuredCites(text) {
+  const out = [];
+  let from = 0;
+  while (from < text.length) {
+    const open = text.indexOf('[', from);
+    if (open === -1) break;
+    let p = open + 1;
+    if (text.slice(p, p + 12).toLowerCase() === 'semanto-cite') p += 12;
+    else if (text.slice(p, p + 4).toLowerCase() === 'cite') p += 4;
+    else { from = open + 1; continue; }
+    while (p < text.length && /\s/.test(text[p])) p++;
+    if (text[p] !== ':') { from = open + 1; continue; }
+    const close = text.indexOf(']', p + 1);
+    if (close === -1) break;
+    if (close === p + 1) { from = open + 1; continue; }
+    const m = [text.slice(open, close + 1), text.slice(p + 1, close)];
+    m.index = open;
+    out.push(m);
+    from = close + 1;
+  }
+  return out;
 }
