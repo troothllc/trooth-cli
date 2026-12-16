@@ -17,8 +17,10 @@
 // arguments stay on this machine. This module prints nothing and never exits
 // the process. It imports only node: built-ins and this package's modules.
 
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
+import { canonicalizeRecord } from './jcs.mjs';
 import { PINNED_LOG_VKEYS, PINNED_WITNESSES } from './log-trust.mjs';
 import { parseVkey } from './tlog.mjs';
 import { stripTrailingSlashes } from './text.mjs';
@@ -26,8 +28,50 @@ import { parseCosignerVkey } from './witness.mjs';
 import { parsePolicy as parsePolicyText, PolicyError, toolCovered, targetHosts, normalizeHost, normalizePolicy, hostOfValue, asText } from './guard-policy.mjs';
 import { decideFrom, validateDecision, GUARD_DECISION_SCHEMA, REASON_CODES } from './guard-decide.mjs';
 import { gatherFacts, fetchBundle, writeCached, readCached, factsFromBundle, Unreachable } from './guard-evidence.mjs';
+import { normalizeSlotText, parseSpokenNumber } from './lexical-normalizer.mjs';
+import { detectCompanyEntity, routeCompanyEntity } from './entity-router.mjs';
+import { scanCanonicalTokens, checkSlotsAgainstRecord } from './slot-guard.mjs';
+import { extractPromptPremises, groundPromptPremises } from './premise-grounder.mjs';
+import {
+  compileSkeleton,
+  createAciController,
+  enforceModeC,
+  createDualNliVerifier,
+  runConformalCalibrationSuite,
+  ConformalCalibrationError,
+  ModeCFailClosedError,
+  SkeletonLockError,
+} from './conformal-guard.mjs';
+import { extractCitations, enforceCitationGuard, hashPinpointQuote } from './citation-guard.mjs';
 
-export { PolicyError, GUARD_DECISION_SCHEMA, REASON_CODES, decideFrom, validateDecision, normalizePolicy };
+export {
+  PolicyError,
+  GUARD_DECISION_SCHEMA,
+  REASON_CODES,
+  decideFrom,
+  validateDecision,
+  normalizePolicy,
+  // Stage C guard modules
+  normalizeSlotText,
+  parseSpokenNumber,
+  detectCompanyEntity,
+  routeCompanyEntity,
+  scanCanonicalTokens,
+  checkSlotsAgainstRecord,
+  extractPromptPremises,
+  groundPromptPremises,
+  compileSkeleton,
+  createAciController,
+  enforceModeC,
+  createDualNliVerifier,
+  runConformalCalibrationSuite,
+  ConformalCalibrationError,
+  ModeCFailClosedError,
+  SkeletonLockError,
+  extractCitations,
+  enforceCitationGuard,
+  hashPinpointQuote,
+};
 
 let VERSION = '0.0.0';
 try { VERSION = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version; } catch {}
@@ -150,4 +194,160 @@ export function createGuard(opts = {}) {
   }
 
   return Object.freeze({ policy, applies, targetHost, decide, decideToolCall, saveBundle, readCached: (d) => (cache ? readCached(cache.dir, d) : null) });
+}
+
+/**
+ * Unified Stage C guard pipeline chaining:
+ *   1. Lexical normalization (lexical-normalizer.mjs)
+ *   2. Deterministic entity routing (entity-router.mjs)
+ *   3. Pre-gen premise grounding (premise-grounder.mjs)
+ *   4. Finite-state slot guard (slot-guard.mjs)
+ *   5. Dual-NLI + Mode C conformal ACI guard (conformal-guard.mjs)
+ *   6. Citation integrity guard (citation-guard.mjs)
+ */
+export async function runStageCGuardPipeline({
+  prompt = '',
+  draft = undefined,
+  claim = undefined,
+  premise = '',
+  evidence = null,
+  knownEntities = [],
+  lookupFn = null,
+  signedSlots = [],
+  closedWorldLanes = [],
+  signedCitations = [],
+  nliVerifier = null,
+  nliConfidence = null,
+  aciController = null,
+  aciThreshold = null,
+  failMode = 'abstain',
+  retries = 0,
+  repairFn = null,
+  strictPremises = false,
+  options = {},
+} = {}) {
+  const draftText = typeof draft === 'string' ? draft : (typeof claim === 'string' ? claim : '');
+  if (typeof draftText !== 'string' || draftText.length === 0) {
+    throw new TypeError('runStageCGuardPipeline requires a non-empty string draft or claim.');
+  }
+  const promptText = typeof prompt === 'string' ? prompt : '';
+
+  // 1. Lexical normalization
+  const normalizedPrompt = promptText ? normalizeSlotText(promptText, options) : '';
+  const normalizedDraft = normalizeSlotText(draftText, options);
+
+  // 2. Deterministic host entity routing
+  const entityRouting = await routeCompanyEntity(promptText || draftText, knownEntities, lookupFn);
+
+  // 3. Pre-gen premise grounding
+  const premiseGrounding = promptText
+    ? groundPromptPremises(promptText, signedSlots, closedWorldLanes, options)
+    : {
+        status: 'grounded',
+        matches: [],
+        conflicts: [],
+        unbacked: [],
+        premises: [],
+        normalizedPrompt: '',
+      };
+
+  // 4. Finite-state slot-level guard
+  const slotGuard = checkSlotsAgainstRecord(draftText, signedSlots, closedWorldLanes, options);
+
+  // 5. Dual-NLI + Mode C conformal ACI guard
+  const verifier = nliVerifier || createDualNliVerifier({ minicheckEndpoint: null, hhemEndpoint: null });
+  let dualNli = null;
+  let effectiveConfidence;
+  if (typeof nliConfidence === 'number' && Number.isFinite(nliConfidence)) {
+    effectiveConfidence = nliConfidence;
+  } else {
+    dualNli = await verifier.evaluate({
+      claim: draftText,
+      premise: premise || promptText,
+      evidence,
+      signedSlots,
+      options,
+    });
+    effectiveConfidence = dualNli.confidence;
+  }
+
+  let effectiveThreshold;
+  if (typeof aciThreshold === 'number' && Number.isFinite(aciThreshold)) {
+    effectiveThreshold = aciThreshold;
+  } else if (aciController && typeof aciController.threshold === 'function') {
+    effectiveThreshold = aciController.threshold().minConfidence;
+  } else {
+    effectiveThreshold = 0.65;
+  }
+
+  const conformal = enforceModeC({
+    draft: draftText,
+    signedSlots,
+    closedWorldLanes,
+    nliConfidence: effectiveConfidence,
+    aciThreshold: effectiveThreshold,
+    failMode,
+    retries,
+    repairFn,
+    options,
+  });
+
+  // 6. Citation integrity guard
+  const candidateForCitations = conformal.output ?? draftText;
+  const citationGuard = enforceCitationGuard(candidateForCitations, signedCitations);
+
+  // Fail-closed aggregation across all Stage C gates
+  const reasons = [];
+  if (premiseGrounding.conflicts.length > 0) {
+    reasons.push('REFUTED_PREMISE');
+  }
+  if (strictPremises && premiseGrounding.unbacked.length > 0) {
+    reasons.push('UNBACKED_PREMISE');
+  }
+  if (!slotGuard.ok) {
+    reasons.push('SLOT_GUARD_VIOLATION');
+  }
+  if (!conformal.ok) {
+    const cReason = conformal.reason || 'CONFORMAL_THRESHOLD_NOT_MET';
+    if (!reasons.includes(cReason)) reasons.push(cReason);
+  }
+  if (!citationGuard.allowed) {
+    reasons.push('CITATION_GUARD_BLOCKED');
+  }
+
+  const allowed = reasons.length === 0;
+  const decision = allowed ? 'allow' : 'block';
+  const output = allowed ? (conformal.output ?? draftText) : null;
+
+  const pipelineDigest = createHash('sha256')
+    .update(canonicalizeRecord({
+      schema: 'trooth.stage-c-pipeline.v1',
+      decision,
+      allowed,
+      reasons,
+      normalizedPrompt,
+      normalizedDraft,
+      conformalReceiptDigest: conformal.receipt.receiptDigest,
+      citationReceiptSha256: citationGuard.receiptSha256,
+    }), 'utf8')
+    .digest('hex');
+
+  return {
+    schema: 'trooth.stage-c-pipeline.v1',
+    allowed,
+    decision,
+    output,
+    reasons,
+    lexical: {
+      normalizedPrompt,
+      normalizedDraft,
+    },
+    entityRouting,
+    premiseGrounding,
+    slotGuard,
+    dualNli,
+    conformal,
+    citationGuard,
+    pipelineDigest,
+  };
 }

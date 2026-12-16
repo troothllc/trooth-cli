@@ -195,7 +195,7 @@ import { statementId } from './lib/ids.mjs';
 import { hashTool, manifestOf, diffTools, listTools } from './lib/mcp-tools.mjs';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { loadPolicy as loadGuardPolicy, createGuard, PolicyError } from './lib/guard.mjs';
+import { loadPolicy as loadGuardPolicy, createGuard, PolicyError, runStageCGuardPipeline } from './lib/guard.mjs';
 import { addedLines, scanLines } from './lib/guard-ci.mjs';
 import { generateDeclarationKey, readPrivateJwk, publicJwkOf, buildDeclaration, checkDeclaration, fetchDeclaration, readKeyPin, pinStatus, pinLine, isSignatureProblem, readRecordHead, recordBindingState, DeclarationError, DECLARATION_PATH, MAX_VALIDITY_DAYS, DEFAULT_VALIDITY_DAYS, DOH_URL, keyIdFor, jwkThumbprint } from './lib/declaration.mjs';
 import { ID_TYPES } from './lib/ids.mjs';
@@ -203,6 +203,9 @@ import { SECTION_NAMES, SECTION_OF_CATEGORY, parseSectionArgs, buildSections, re
 import { verifyEvidence, verifyDelegationReceipt, verifyLogCommitment, commitmentFromLogEntry, extractJws, EvidenceInputError, PUBLIC_STATES } from './lib/evidence.mjs';
 import { homedir } from 'node:os';
 import { AGENT_COMMANDS, AGENT_HELP, agentMain, helpAsked, updateNotice } from './lib/agent.mjs';
+import { auditProofBundle } from './lib/audit-proof.mjs';
+import { runProofHarness } from './lib/proof-harness.mjs';
+import { runTriggerBenchmark, DEFAULT_MANIFEST_URL } from './lib/trigger-benchmark.mjs';
 import { join, relative, extname, basename, dirname } from 'node:path';
 
 // The record projection, GET /api/network/profile, is served by the website:
@@ -349,6 +352,9 @@ const FLAGS = {
   guard: { bool: ['--json', '--offline'], value: ['--policy', '--tool', '--host', '--args', '--cache', '--max-age', '--base', '--log-vkey', '--timeout-ms'], multi: ['--witness'] },
   evidence: { bool: ['--json', '--online', '--log'], value: ['--keys', '--protocol', '--reference', '--log-index'] },
   delegation: { bool: ['--json', '--log'], value: ['--keys', '--delegation', '--log-index'] },
+  'audit-proof': { bool: ['--json', '--strict-crypto'], value: [] },
+  'run-proof': { bool: ['--json'], value: ['--out'] },
+  'benchmark-triggers': { bool: ['--json'], value: ['--manifest', '--out'] },
 };
 
 /** Commands that existed in an earlier release and are gone. Naming them explicitly
@@ -427,6 +433,9 @@ ${B}Usage${X}
   trooth completion bash|zsh|fish|powershell   Shell completion
   trooth status [--json]    Whether trooth.co, the API, Semanto and the MCP server answer, and recent incidents
   trooth harness [show|status|run|kappa] <id>   The frozen measurement harnesses and their cost estimates; run needs the founder's approval token
+  trooth audit-proof <bundle.json> [--strict-crypto] [--json]   Offline audit of an RFC-003 proof bundle and its statistical recomputations
+  trooth run-proof <config.json> [--out bundle.json] [--json]   Run the 4-layer RFC-003 causal proof harness and emit an auditable bundle
+  trooth benchmark-triggers [--manifest <url>] [--out <file>] [--json]   Run the 40-prompt unprompted MCP tool-trigger benchmark
   trooth <command> --help   A command's usage, flags and exit codes (also: trooth help <command>)
   trooth --help | --version
 
@@ -851,6 +860,7 @@ const COMMAND_HELP = {
       'trooth guard hook --policy <file>',
       'trooth guard ci --policy <file> [--base <ref>] [paths...]',
       'trooth guard cache --policy <file> --cache <dir> <domain>...',
+      'trooth guard stage-c <input.json> [--json]',
     ],
     about: [
       'The pre-execution guardrail (docs/GUARD.md): allow, hold or deny one action an agent is about to',
@@ -943,6 +953,7 @@ const COMMAND_HELP = {
   'guard cache': {
     usage: [
       'trooth guard cache --policy <file> --cache <dir> <domain>...',
+      'trooth guard stage-c <input.json> [--json]',
       '                   [--log-vkey <key>] [--witness <vkey>]... [--timeout-ms <ms>] [--json]',
     ],
     about: ['Reads and checks the signed records for each domain and saves them as bundles in <dir>, for guard decide --offline.'],
@@ -960,6 +971,21 @@ const COMMAND_HELP = {
       SEVEN,
     ],
     examples: ['trooth guard cache --policy policy.yaml --cache .trooth-cache trooth.co'],
+  },
+  'guard stage-c': {
+    usage: ['trooth guard stage-c <input.json> [--json]'],
+    about: [
+      'Run the unified Stage C guard pipeline (lexical normalization, entity routing, premise grounding, slot guard, dual-NLI Mode C conformal check, and citation guard) against a JSON input file.',
+    ],
+    flags: [
+      ['--json', 'one JSON document on stdout; diagnostics on stderr'],
+    ],
+    exits: [
+      ['0', 'allow: all Stage C checks passed'],
+      ['2', 'usage error, missing input path, or invalid JSON'],
+      ['21', 'block: one or more Stage C gates blocked the draft'],
+    ],
+    examples: ['trooth guard stage-c input.json --json'],
   },
   declare: {
     usage: [
@@ -1151,6 +1177,58 @@ const COMMAND_HELP = {
     ],
     examples: ['trooth delegation verify delegation.json', 'trooth delegation verify receipt.jws --keys keys.json --json', 'trooth delegation verify delegation.json --log'],
   },
+  'audit-proof': {
+    usage: ['trooth audit-proof <bundle.json> [--strict-crypto] [--json]'],
+    about: [
+      'Audit a TROOTH-RFC-003 proof bundle locally and offline. Checks pre-registration SHA-256 integrity, at least two distinct external witness cosignatures (with Ed25519 signature checking when public keys are present, or mandatory under --strict-crypto), zero dropped runs, and recomputes Wilson 95% confidence intervals, McNemar mid-p values, Holm-Bonferroni adjusted p-values, and Fleiss kappa (>= 0.85 gate).',
+    ],
+    flags: [
+      ['--strict-crypto', 'require at least two distinct external witnesses with passing Ed25519 cryptographic signatures'],
+      ['--json', 'one JSON document on stdout; diagnostics on stderr'],
+    ],
+    exits: [
+      ['0', 'all offline audit checks and statistical gates passed'],
+      ['2', 'usage error, missing bundle path, or unreadable JSON'],
+      ['9', 'one or more audit checks or statistical gates failed'],
+      SEVEN,
+    ],
+    examples: ['trooth audit-proof bundle.json', 'trooth audit-proof bundle.json --strict-crypto --json'],
+  },
+  'run-proof': {
+    usage: ['trooth run-proof <config.json> [--out <bundle.json>] [--json]'],
+    about: [
+      'Run the automated 4-layer TROOTH-RFC-003 causal proof harness locally. Evaluates paired agent runs (HR1/AP50), fresh-domain before/after delta (HR2), tracer-fact recall and latency (HR3), 200-answer 3-family judge calibration with a Fleiss kappa >= 0.85 fail-closed gate (HR4/E9), and optional 3-group staggered canary DID, emitting a bundle that passes trooth audit-proof.',
+    ],
+    flags: [
+      ['--out <path>', 'write the generated proof bundle JSON to this file path'],
+      ['--json', 'one JSON document on stdout; diagnostics on stderr'],
+    ],
+    exits: [
+      ['0', 'all four layers and offline audit gates passed (including Fleiss kappa >= 0.85)'],
+      ['2', 'usage error, missing config path, or invalid config JSON'],
+      ['9', 'fail closed: Fleiss kappa < 0.85 or one or more audit gates failed'],
+      SEVEN,
+    ],
+    examples: ['trooth run-proof proof-config.json --out bundle.json', 'trooth run-proof proof-config.json --json'],
+  },
+  'benchmark-triggers': {
+    usage: ['trooth benchmark-triggers [--manifest <url|file>] [--out <file>] [--json]'],
+    about: [
+      'Run the deterministic 40-prompt cross-frontier unprompted tool-trigger benchmark plus 10 negative control prompts against an MCP v3 manifest. Checks prompt-injection safety (0 flags), unprompted pickup rate (>= 90%), and false-positive rate (<= 5%), emitting a SHA-256 canonical receipt.',
+    ],
+    flags: [
+      ['--manifest <url|file>', `MCP v3 manifest URL or local JSON path (default: ${DEFAULT_MANIFEST_URL})`],
+      ['--out <file>', 'write the JSON benchmark receipt to this file path'],
+      ['--json', 'one JSON document on stdout; diagnostics on stderr'],
+    ],
+    exits: [
+      ['0', 'pickup >= 90%, false-positive <= 5%, and 0 safety flags'],
+      ['2', 'usage error or unreadable manifest'],
+      ['9', 'one or more benchmark gates failed'],
+      SEVEN,
+    ],
+    examples: ['trooth benchmark-triggers --json', 'trooth benchmark-triggers --manifest https://mcp.trooth.co/v3/manifest.json --out receipt.json'],
+  },
 };
 
 /** The help for `trooth <key>`: usage, what it does, flags, exit codes, examples. */
@@ -1193,7 +1271,7 @@ function commandHelpText(key) {
 }
 
 /** The commands that take a subcommand, and how each finds it in argv. */
-const SUBCOMMANDS = { log: ['checkpoint', 'monitor', 'receipt'], guard: ['decide', 'hook', 'ci', 'cache'], declare: ['init', 'sign', 'check'], evidence: ['verify'], delegation: ['verify'] };
+const SUBCOMMANDS = { log: ['checkpoint', 'monitor', 'receipt'], guard: ['decide', 'hook', 'ci', 'cache', 'stage-c'], declare: ['init', 'sign', 'check'], evidence: ['verify'], delegation: ['verify'] };
 
 /**
  * Whether argv asks for a command's help (--help or -h anywhere before `--`,
@@ -3282,7 +3360,21 @@ async function guardCmd() {
     if (rest.length) return guardHookUsage(`unexpected argument: ${rest.join(' ')}`);
     return guardHook(flags);
   }
-  if (!['decide', 'ci', 'cache'].includes(sub)) fail(EXIT.USAGE, 'trooth guard takes decide, hook, ci or cache. Try: trooth guard decide --policy policy.yaml --tool payments.create_payout --host api.payments.example, or trooth guard --help');
+  if (sub === 'stage-c') {
+    if (rest.length !== 1) fail(EXIT.USAGE, 'trooth guard stage-c requires one <input.json> path.');
+    const input = readJsonFile(rest[0], 'the Stage C guard input');
+    let result;
+    try { result = await runStageCGuardPipeline(input); }
+    catch (e) { fail(EXIT.USAGE, `${rest[0]}: ${e && e.message ? e.message : e}`); }
+    if (asJson) {
+      emitJson(result);
+    } else {
+      out(`${B}Stage C guard${X}  ${result.allowed ? `${J}allow${X}` : `${R}block${X}`}${result.reasons.length ? `  (${result.reasons.join(', ')})` : ''}`);
+      out(`  digest  ${result.pipelineDigest}`);
+    }
+    return result.allowed ? EXIT.OK : EXIT.GUARD_DENY;
+  }
+  if (!['decide', 'ci', 'cache'].includes(sub)) fail(EXIT.USAGE, 'trooth guard takes decide, hook, ci, cache or stage-c. Try: trooth guard decide --policy policy.yaml --tool payments.create_payout --host api.payments.example, or trooth guard --help');
   let guard;
   try { guard = await guardFromFlags(flags, { needCache: sub === 'cache' }); }
   catch (e) { fail(EXIT.USAGE, e.message); }
@@ -3820,6 +3912,146 @@ async function delegationCmd() {
   return code;
 }
 
+function auditProofCmd() {
+  const { flags, positional } = parseArgs('audit-proof');
+  if (positional.length !== 1) {
+    fail(EXIT.USAGE, 'trooth audit-proof requires one <bundle.json> path.');
+  }
+  const bundlePath = positional[0];
+  const bundle = readJsonFile(bundlePath, 'the audit proof bundle');
+  const strictCrypto = Boolean(flags['--strict-crypto']);
+  let result;
+  try {
+    result = auditProofBundle(bundle, { strictCrypto });
+  } catch (e) {
+    fail(EXIT.USAGE, `${bundlePath}: ${e && e.message ? e.message : e}`);
+  }
+  const code = result.ok ? EXIT.OK : EXIT.MISMATCH;
+  if (asJson) {
+    emitJson({ ok: result.ok, exit: code, bundle: bundlePath, checks: result.checks, stats: result.stats });
+    return code;
+  }
+  out(`${B}Audit proof${X}  ${bundlePath}  ${result.ok ? `${J}ok${X}` : `${R}failed${X}`}`);
+  const c = result.checks;
+  out(`  preregistration ${c.preregistration.ok ? `${J}ok${X}` : `${R}fail${X}`}  ${c.preregistration.detail}`);
+  out(`  witnesses       ${c.witnesses.ok ? `${J}ok${X}` : `${R}fail${X}`}  ${c.witnesses.detail}`);
+  out(`  dropped runs    ${c.zeroDroppedRuns.ok ? `${J}ok${X}` : `${R}fail${X}`}  ${c.zeroDroppedRuns.detail}`);
+  out(`  fleiss kappa    ${c.fleissKappa.ok ? `${J}ok${X}` : `${R}fail${X}`}  ${c.fleissKappa.detail}`);
+  if (!c.reportedStatsMatch.ok) {
+    out(`  reported stats  ${R}fail${X}  ${c.reportedStatsMatch.mismatches.length} mismatch(es)`);
+  }
+  if (result.stats.wilson.length) {
+    for (const w of result.stats.wilson) {
+      out(`  wilson 95%      ${w.name}: ${w.proportion.toFixed(4)} [${w.lower.toFixed(4)}, ${w.upper.toFixed(4)}] (${w.successes}/${w.trials})`);
+    }
+  }
+  if (result.stats.mcnemar.length) {
+    for (const m of result.stats.mcnemar) {
+      out(`  mcnemar mid-p   ${m.name}: ${m.midP.toExponential(4)} (b=${m.b}, c=${m.c})`);
+    }
+  }
+  if (result.stats.holmBonferroni.length) {
+    out(`  holm-bonferroni [${result.stats.holmBonferroni.map((p) => p.toExponential(4)).join(', ')}]`);
+  }
+  return code;
+}
+
+function runProofCmd() {
+  const { flags, positional } = parseArgs('run-proof');
+  if (positional.length !== 1) {
+    fail(EXIT.USAGE, 'trooth run-proof requires one <config.json> path.');
+  }
+  const configPath = positional[0];
+  const config = readJsonFile(configPath, 'the proof harness config');
+  let result;
+  try {
+    result = runProofHarness(config);
+  } catch (e) {
+    fail(EXIT.USAGE, `${configPath}: ${e && e.message ? e.message : e}`);
+  }
+  const outPath = flags['--out'] || null;
+  if (outPath) {
+    try {
+      const parent = dirname(outPath);
+      if (parent && parent !== '.') mkdirSync(parent, { recursive: true });
+      writeFileSync(outPath, JSON.stringify(result.bundle, null, 2) + '\n', 'utf8');
+    } catch (e) {
+      fail(EXIT.USAGE, `could not write proof bundle to ${outPath}: ${e && e.message ? e.message : e}`);
+    }
+  }
+  const code = result.passed ? EXIT.OK : EXIT.MISMATCH;
+  if (asJson) {
+    emitJson({
+      ok: result.passed,
+      passed: result.passed,
+      exit: code,
+      config: configPath,
+      out: outPath,
+      bundle: result.bundle,
+      audit: result.audit,
+    });
+    return code;
+  }
+  out(`${B}Proof harness${X}  ${configPath}  ${result.passed ? `${J}passed${X}` : `${R}failed${X}`}`);
+  out(`  HR1 paired      delta ${result.layers.pairedAgent.delta.toFixed(4)}  mid-p ${result.layers.pairedAgent.mcnemar.midP.toExponential(4)}`);
+  out(`  HR2 fresh       delta ${result.layers.freshDomain.delta.toFixed(4)}`);
+  out(`  HR3 tracer      recall ${result.layers.tracerFacts.recall.toFixed(4)} (${result.layers.tracerFacts.adoptedCount}/${result.layers.tracerFacts.totalPlanted})`);
+  out(`  HR4 kappa       ${result.layers.judgeCalibration.fleiss.kappa.toFixed(4)} (gate >= ${result.layers.judgeCalibration.threshold})  ${result.layers.judgeCalibration.passed ? `${J}ok${X}` : `${R}fail${X}`}`);
+  if (result.layers.staggeredCanary) {
+    out(`  DID canary      ATT ${result.layers.staggeredCanary.att.toFixed(4)}  pre-trend ${result.layers.staggeredCanary.preTrendDelta.toFixed(4)}`);
+  }
+  if (outPath) {
+    out(`  bundle          ${outPath}`);
+  }
+  return code;
+}
+
+async function benchmarkTriggersCmd() {
+  const { flags, positional } = parseArgs('benchmark-triggers');
+  if (positional.length > 0) {
+    fail(EXIT.USAGE, 'trooth benchmark-triggers takes no positional arguments.');
+  }
+  const manifestArg = flags['--manifest'] || DEFAULT_MANIFEST_URL;
+  const outPath = flags['--out'] || null;
+  let opts;
+  if (/^https?:\/\//i.test(manifestArg)) {
+    opts = { manifestUrl: manifestArg };
+  } else {
+    const manifest = readJsonFile(manifestArg, 'the MCP manifest');
+    opts = { manifest, manifestUrl: manifestArg };
+  }
+  let result;
+  try {
+    result = await runTriggerBenchmark(opts);
+  } catch (e) {
+    fail(EXIT.UPSTREAM, `benchmark-triggers failed: ${e && e.message ? e.message : e}`);
+  }
+  if (outPath) {
+    try {
+      const parent = dirname(outPath);
+      if (parent && parent !== '.') mkdirSync(parent, { recursive: true });
+      writeFileSync(outPath, JSON.stringify(result, null, 2) + '\n', 'utf8');
+    } catch (e) {
+      fail(EXIT.USAGE, `could not write benchmark receipt to ${outPath}: ${e && e.message ? e.message : e}`);
+    }
+  }
+  const code = result.ok ? EXIT.OK : EXIT.MISMATCH;
+  if (asJson) {
+    emitJson({ ok: result.ok, exit: code, out: outPath, ...result });
+    return code;
+  }
+  out(`${B}Trigger benchmark${X}  ${result.manifestUrl}  ${result.ok ? `${J}ok${X}` : `${R}failed${X}`}`);
+  out(`  tools           ${result.toolCount}`);
+  out(`  safety flags    ${result.safetyFlags.length}  ${result.safetyFlags.length === 0 ? `${J}ok${X}` : `${R}fail${X}`}`);
+  out(`  pickup          ${(result.pickup.proportion * 100).toFixed(1)}% (${result.pickup.successes}/${result.pickup.trials}) [${(result.pickup.lower * 100).toFixed(1)}%, ${(result.pickup.upper * 100).toFixed(1)}%]  ${result.pickup.passed ? `${J}ok${X}` : `${R}fail${X}`}`);
+  out(`  false positive  ${(result.falsePositive.proportion * 100).toFixed(1)}% (${result.falsePositive.successes}/${result.falsePositive.trials}) [${(result.falsePositive.lower * 100).toFixed(1)}%, ${(result.falsePositive.upper * 100).toFixed(1)}%]  ${result.falsePositive.passed ? `${J}ok${X}` : `${R}fail${X}`}`);
+  out(`  receipt sha256  ${result.receiptSha256}`);
+  if (outPath) {
+    out(`  out             ${outPath}`);
+  }
+  return code;
+}
+
 function guardHookUsage(why) { diag(`trooth guard: ${why}`); return 2; }
 
 /** Set for `trooth guard hook`: Claude Code lets the tool run on any exit but 0 and 2. */
@@ -3865,6 +4097,9 @@ async function main() {
   if (cmd === 'declare') return declareCmd();
   if (cmd === 'evidence') return evidenceCmd();
   if (cmd === 'delegation') return delegationCmd();
+  if (cmd === 'audit-proof') return auditProofCmd();
+  if (cmd === 'run-proof') return runProofCmd();
+  if (cmd === 'benchmark-triggers') return benchmarkTriggersCmd();
   if (Object.prototype.hasOwnProperty.call(RETIRED, cmd)) {
     fail(EXIT.USAGE, `\`trooth ${cmd}\` is retired. ${RETIRED[cmd]} Run \`trooth --help\`.`);
   }

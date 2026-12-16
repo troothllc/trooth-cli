@@ -12,8 +12,8 @@
         "yaml": "2.9.1"
       },
       "bin": {
-        "trooth": "bin/trooth.mjs",
-        "semanto": "bin/semanto.mjs"
+        "semanto": "bin/semanto.mjs",
+        "trooth": "bin/trooth.mjs"
       },
       "engines": {
         "node": ">=18"
