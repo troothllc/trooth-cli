@@ -4,7 +4,7 @@
 
 <h1 align="center">trooth</h1>
 
-<p align="center"><b>Read any company's record on the Trooth Network from your terminal.</b><br>No key. No account. Every fact shows who said it and when.</p>
+<p align="center"><b>Read any company's signed Semanto record from your terminal.</b><br>No key. No account. Every fact shows who said it and when.</p>
 
 <p align="center">
   <a href="https://www.npmjs.com/package/trooth"><img src="https://img.shields.io/npm/v/trooth?label=npm&color=0B0B0B" alt="npm version"></a>
@@ -26,7 +26,7 @@
 
 ```bash
 npx trooth check trooth.co      # the record, its evidence state and its newest events
-npx trooth profile trooth.co    # the complete Trust Profile, section by section
+npx trooth profile trooth.co    # the complete signed company record, section by section
 npx trooth verify trooth.co     # check Trooth's signed witness statement on your machine
 ```
 
@@ -34,7 +34,7 @@ Node 18 or newer. Nothing to configure.
 
 ## Put your company on the Network
 
-Trooth operates the Trooth Network: one free, public, machine-readable record per company, carrying its identity, products, commercial terms, people, documents, security and privacy posture, AI practices, procurement terms and relationships. Buyers read it instead of sending another questionnaire, and so do the AI assistants they ask.
+Trooth builds Semanto: one signed, machine-readable copy of a company's public website facts (identity, products, pricing, policies, contacts, and security details), checked directly against the company's DNS key. AI assistants and developers read it directly with no key and no account.
 
 **[Claim your company's record](https://trooth.co/signup)**. It is free. Once it is published, `npx trooth check yourcompany.com` reads it, and so does every assistant connected to the [Trooth MCP connector](https://github.com/troothllc/trooth-mcp).
 
@@ -59,7 +59,7 @@ One dependency, pinned to an exact version and locked in `npm-shrinkwrap.json`: 
 | Command | What it does |
 |---|---|
 | `trooth check <domain>` | Reads a company's record from the live Network and prints its listing and evidence state, the date of the witnessed reading and of first publication, the live-probe and self-attestation counts, the badge id, the id of the signing key, and the three newest events in its ledger, newest first. `--json` adds the signature itself and every event the feed returns. It does not check the signature. |
-| `trooth profile <domain>` | Prints the company's complete Trust Profile, section by section: every section the record carries, each fact with its value, who said it and its date when Trooth recorded one ("date unknown" otherwise, never borrowed), and "not published" for a section the company left empty. `--section security,privacy` picks sections by the MCP tool's names; `--json` and `--markdown` print the same profile as one JSON document or as Markdown. The profile is the company's own declared record and is not signed; `verify` checks the one signed object. New in 0.16.4. |
+| `trooth profile <domain>` | Prints the company's complete signed record, section by section: every section the record carries, each fact with its value, who said it and its date when Trooth recorded one ("date unknown" otherwise, never borrowed), and "not published" for a section the company left empty. `--section security,privacy` picks sections by the MCP tool's names; `--json` and `--markdown` print the same profile as one JSON document or as Markdown. The profile is the company's own declared record and is not signed; `verify` checks the one signed object. New in 0.16.4. |
 | `trooth verify <domain>` | Checks the record's signed witness statement on your machine, trusting no summary from Trooth: the Ed25519 signature over the exact payload bytes, the key's lifecycle on `api.trooth.co/public/keys`, that it was signed for the domain you asked about, the count identities, and for a v2 statement the SHA-256 of the exact check mapping and of the evidence manifest. `--file` reads a saved profile or statement; `--offline --keys <file>` sends nothing at all; `--save-bundle` keeps every input in one file and `--bundle` checks it later with no network. Statements v1, v2 and v3 (RFC 8785 bytes) are checked. The rules are in [docs/VERIFY.md](docs/VERIFY.md), and [tests/vectors](tests/vectors/vectors.json) holds 27 cases plus 7 bundles any other implementation must agree on. New in 0.7.0; bundles and v3 new in 0.8.0; the witness statement log and corrections new in 0.9.0. |
 | `trooth public-record <domain>` | What the company has published outside its own site, read by Trooth from the authorities that hold it: its SEC filer record and filings (10-K, 10-Q, 8-K with item numbers, including material cybersecurity incidents and auditor changes), annual revenue, net income and assets as filed in XBRL, its LEI record and parents, DNS mail authentication beyond SPF and DMARC, certificates for the domain in Certificate Transparency logs, its security.txt, the pages its home page links to, an exact-name check against the OFAC list, SAM.gov registrations and exclusions, patent applications, entries in four state business registries, FTC merger review notices, the domain's registration, the changes those sources record and the subjects the reading names, and the evidence tying each identifier to the domain (its own 10-K's XBRL namespace, or the registry naming the domain). A look-alike site that copies a company's name is reported as a claim, never tied. Each reading is named by its SHA-256 in a statement Trooth signs and logs, and the command checks that statement, its key and its log entry. `--cik`, `--lei` and `--ticker` name the identifier when the site does not. Rules in [docs/EVIDENCE.md](docs/EVIDENCE.md). New in 0.10.0; signed, with the new sources, in 0.11.0; SAM.gov, patents, state registries, merger review, RDAP, changes and subjects in 0.12.0. |
 | `trooth mcp-tools [endpoint]` | The MCP servers whose tool lists Trooth reads and logs, or one server's reading: each tool's description and definition hash, the manifest hash, what changed since the last reading, and the signed statement and its log entry, all checked here. `--live` reads the server's tool list from your machine and says whether it is still the one Trooth logged, tool by tool. Rules in [docs/EVIDENCE.md](docs/EVIDENCE.md) section 9. New in 0.12.0. |
@@ -118,7 +118,7 @@ trooth check trooth.co
 Example output. The values are illustrative; the shape is what the binary prints.
 
 ```
-Trooth Network // public record · read-only //
+Trooth // public signed record · read-only //
 Trooth, LLC   trooth.co
 Listing state: listed; Trooth witnessed a reading   reading dated 2026-09-26   first published 2026-08-01
 
@@ -132,7 +132,7 @@ Badge rw_...   Key trooth-master-2026-09
 Latest ledger events, newest first
   • 2026-09-26  live probes re-read
   • 2026-09-26  reading completed
-  • 2026-08-01  record published to the Trooth Network
+  • 2026-08-01  signed record published on Trooth
   --json carries the whole ledger, with the feed's own wording for each event.
 
 This command did not check the record's signature. The signature covers the
@@ -149,16 +149,16 @@ The line that begins `Listing state:` gives the listing and evidence state, deci
 | `listed_not_witnessed` | listed; no reading witnessed | 5 | The record says it was not witnessed, or its reading read no probe. |
 | `listed_evidence_unknown` | listed; the reading could not be read from this record | 5 | Listed, with no reading this CLI can interpret. |
 | `revoked` | revoked | 1 | The record says it was revoked or withdrawn. |
-| `not_listed` | not listed in the Trooth Network's public feed | 1 | The documented not-listed answer: a JSON 404 whose body says `listed: false`. |
+| `not_listed` | not listed in Trooth's public signed feed | 1 | The documented not-listed answer: a JSON 404 whose body says `listed: false`. |
 | `service_error` | (an error on stderr) | 3 | Anything else. Never read as an answer about the company. |
 
 The two counts use the same form as the record page on trooth.co: live probes (how many were read at the last reading, and how many of those returned the expected result) and self-attestations (how many the company was asked for, and how many it attested). Live probes are readings Trooth took itself; self-attestations are the company's statements about itself, which Trooth records and does not witness. The counts come from the directory record; they are the counts of the signed reading, and not any other total a page may show.
 
-The events section prints the three newest entries in the record's ledger, newest first, by timestamp; entries with the same timestamp keep the feed's order, the later entry first. Known event types get a plain label: `scan_completed` prints as "reading completed", `standing_published` as "record published to the Trooth Network" and `rewitnessed` as "live probes re-read". A type the CLI does not know prints with its underscores turned into spaces. `--json` carries every event the feed returns, with its type and detail exactly as the feed has them.
+The events section prints the three newest entries in the record's ledger, newest first, by timestamp; entries with the same timestamp keep the feed's order, the later entry first. Known event types get a plain label: `scan_completed` prints as "reading completed", `standing_published` as "signed record published on Trooth" and `rewitnessed` as "live probes re-read". A type the CLI does not know prints with its underscores turned into spaces. `--json` carries every event the feed returns, with its type and detail exactly as the feed has them.
 
 **What `check` accepts.** A bare domain or a URL. It is parsed with the standard URL parser, so case, a trailing dot, the default port (80 or 443), a path and an internationalized name (converted to its ASCII form) normalize to one domain, and a leading `www.` is dropped: `https://Trooth.co:443/path` reads `trooth.co`. A URL with a user name or password, a non-default port, an IP address, a scheme other than http or https, or a name with no dot that no Trooth record carries as its slug is a usage error (exit 2) rather than a guess.
 
-**Domain or slug.** `check`, `verify` and `public-record` also take a Trooth slug, as the MCP connector and the A2A agent do: a bare name with no dot, such as `trooth`. It is resolved on the record projection (`GET https://trooth.co/api/network/profile?q=<slug>&contract=2`, one extra request) to the domain of the record that carries exactly that slug, which stderr names (`trooth is a Trooth slug: the record for trooth.co`), and the command then runs on that domain. A record the projection finds by name rather than by slug is offered as a suggestion, never used; a slug no record carries, or one that names more than one record, is exit 2 with the domain to pass when there is one; a projection that cannot be read is exit 3. A domain is never read as a slug. `verify --offline` and `verify --bundle` cannot resolve a slug and take a domain only, and `declare check` and `guard` take domains only, because they read the site or the host itself.
+**Domain or slug.** `check`, `verify` and `public-record` also take a Trooth slug, as the MCP connector and the A2A agent do: a bare name with no dot, such as `trooth`. It is resolved on the record projection (`GET https://trooth.co/api/company?q=<slug>&contract=2`, one extra request) to the domain of the record that carries exactly that slug, which stderr names (`trooth is a Trooth slug: the record for trooth.co`), and the command then runs on that domain. A record the projection finds by name rather than by slug is offered as a suggestion, never used; a slug no record carries, or one that names more than one record, is exit 2 with the domain to pass when there is one; a projection that cannot be read is exit 3. A domain is never read as a slug. `verify --offline` and `verify --bundle` cannot resolve a slug and take a domain only, and `declare check` and `guard` take domains only, because they read the site or the host itself.
 
 **How `check` asks.** One `GET /directory/api/vendors/<domain>`, with a 15-second deadline (`TROOTH_TIMEOUT_MS` changes it), a 1 MiB limit on the body, redirects refused, a JSON content type required, and at most one retry, only after a connection failure or a 502, 503 or 504. Up to 0.4.4, a plain-text 404 made the CLI download the whole directory list and search it; the single-record route has been served since 2026-09-26, and 0.5.0 has no fallback, so an unexpected answer is a service error, never "not listed".
 
@@ -181,9 +181,9 @@ trooth check trooth.co --json
   "attested": { "passed": 27, "total": 35 },
   "events": [
     { "type": "scan_completed", "at": "2026-08-01T00:00:00Z", "detail": "65 probes read · 64 returned the expected result · 27 declarations recorded · reading signed" },
-    { "type": "standing_published", "at": "2026-08-01T00:00:00Z", "detail": "point-in-time · published to the Trooth Network" },
+    { "type": "standing_published", "at": "2026-08-01T00:00:00Z", "detail": "point-in-time · published on Trooth" },
     { "type": "scan_completed", "at": "2026-08-30T00:00:00Z", "detail": "65 probes read · 64 returned the expected result · 27 declarations recorded · reading signed" },
-    { "type": "standing_published", "at": "2026-08-30T00:00:00Z", "detail": "point-in-time · published to the Trooth Network" }
+    { "type": "standing_published", "at": "2026-08-30T00:00:00Z", "detail": "point-in-time · published on Trooth" }
   ],
   "receipt_signature": "...",
   "authority_key_id": "trooth-master-2026-09",
@@ -205,13 +205,13 @@ A company with no record exits 1 and emits `{"domain": "...", "listed": false, "
 ## `trooth profile`
 
 ```bash
-trooth profile trooth.co                          # every section of the Trust Profile
+trooth profile trooth.co                          # every section of the signed record
 trooth profile trooth --section security,privacy  # a slug works too; two sections
 trooth profile trooth.co --json > profile.json    # one JSON document
 trooth profile trooth.co --markdown > profile.md  # the same, as Markdown
 ```
 
-`profile` prints a company's complete Trust Profile, section by section, from the same single request `check` sends: `GET https://trooth.co/api/network/profile?q=<domain>&contract=2` (`TROOTH_WEB` overrides the base). No key, no account. A bare name with no dot is read as a Trooth slug and resolved to its domain first, as for `check`.
+`profile` prints a company's complete signed record, section by section, from the same single request `check` sends: `GET https://trooth.co/api/company?q=<domain>&contract=2` (`TROOTH_WEB` overrides the base). No key, no account. A bare name with no dot is read as a Trooth slug and resolved to its domain first, as for `check`.
 
 Every section the record carries is printed, in the page's order, with its state and who said it, and then each fact with its value, who said it (the company, Trooth's own observation, a named public source) and its date when Trooth recorded one. A fact the record does not date prints **date unknown**: no date is borrowed from the record's update time, a reading's time or another fact. A section the company left empty prints **not published**, a section shared on request only says so, and a section Trooth could not read on that load says it is unavailable, not empty. Notes the record attaches to a section, group or item are printed with it. A fact two sources disagree about is marked contested and every account is listed; Trooth does not choose between them.
 
@@ -219,7 +219,7 @@ Every section the record carries is printed, in the page's order, with its state
 
 ```
 Trooth   trooth.co   slug trooth
-Trust Profile: https://trooth.co/network/company/trooth
+Signed copy: https://trooth.co/network/company/trooth/signed
 record updated 2026-10-06T01:08:12.526Z · record version 8 · read 2026-10-09T20:56:41.921Z
 
 This profile is the company's own declared record, as Trooth publishes it; facts Trooth observed are labeled as such. It is not signed: what Trooth signs about a company's record is the witness statement for a reading it took of the company's public surface, and that statement covers the reading, not these facts.
@@ -426,7 +426,7 @@ The key is an agent key from trooth.co/dashboard/api-keys. New in 0.25.0.
 | Variable | Effect |
 |---|---|
 | `TROOTH_API` | Base URL of api.trooth.co: the key list, the witness statement log, `public-record`, `mcp-tools`, `guard` and `check`'s labeled fallback. Defaults to `https://api.trooth.co`. `lint` ignores it, because `lint` makes no requests. |
-| `TROOTH_WEB` | Base URL of the record projection (`/api/network/profile`), read by `check`, `profile`, `verify`, a slug's resolution and `guard`. Defaults to `https://trooth.co`. |
+| `TROOTH_WEB` | Base URL of the record projection (`/api/company`), read by `check`, `profile`, `verify`, a slug's resolution and `guard`. Defaults to `https://trooth.co`. |
 | `TROOTH_TIMEOUT_MS` | The deadline for each request, for every command. When unset: 15000, and 45000 for `public-record` (whose `--timeout <seconds>` takes precedence over this variable). The minimum is 1000. |
 | `TROOTH_PROGRESS` | `1` prints `public-record`'s "reading in progress" note on stderr even when stderr is not a terminal; `0` never prints it. By default it is printed only on a terminal, after 5 seconds. |
 | `TROOTH_LINT_MAX_FILES` | The number of selected files after which `lint` stops walking and reports the read as truncated. Defaults to 5000. |
@@ -460,7 +460,7 @@ trooth.co  witness statement v2, read 2026-10-06
 Checked. A valid v2 signature shows that Trooth's key signed these outcome bytes together with the digest of the exact check mapping, the evaluator version, the subject scope and the digest of the evidence manifest. It does not establish the company's identity, an independently established time, or anything the reading did not read.
 ```
 
-It reads three things: the record (`trooth.co/api/network/profile`), the key list (`api.trooth.co/public/keys`) and the check mapping the statement names (only from `trooth.co/standard/check-mapping/`). Then it decides for itself. Every result names the statement by `trooth:statement:<sha256 of the payload bytes>` ([docs/IDS.md](docs/IDS.md)).
+It reads three things: the record (`trooth.co/api/company`), the key list (`api.trooth.co/public/keys`) and the check mapping the statement names (only from `trooth.co/standard/check-mapping/`). Then it decides for itself. Every result names the statement by `trooth:statement:<sha256 of the payload bytes>` ([docs/IDS.md](docs/IDS.md)).
 
 To keep what you checked, and check it again later with no network at all:
 
@@ -572,7 +572,7 @@ Exit codes: 0, it checks; 1, `--online` and Trooth does not know the reference; 
 
 Every release is in [CHANGELOG.md](CHANGELOG.md) and on [GitHub Releases](https://github.com/troothllc/trooth-cli/releases).
 
-The Trooth Network is Trooth's only product. This CLI, the public API and the MCP server are interfaces to that one record, not separate products.
+Semanto is Trooth's product. This CLI, the public API, and the MCP server are interfaces to signed Semanto facts, not separate products.
 
 ## Security
 
